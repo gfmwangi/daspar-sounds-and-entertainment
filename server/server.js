@@ -1,6 +1,7 @@
 import { config } from "./config.js";
 import { db } from "./db/database.js";
 import { createApp } from "./app.js";
+import { sanitizeStartupDiagnostic } from "./security/startupDiagnostics.js";
 
 async function startServer() {
   await db.init();
@@ -34,7 +35,7 @@ async function startServer() {
 }
 
 startServer().catch(async (error) => {
-  console.error(`[Fatal] Backend startup failed: ${error.name || "Error"}. Verify the private runtime configuration and database, then retry.`);
+  console.error(`[Fatal] Backend startup failed: ${sanitizeStartupDiagnostic(error)}`);
   await db.close().catch(() => {});
   process.exitCode = 1;
 });
