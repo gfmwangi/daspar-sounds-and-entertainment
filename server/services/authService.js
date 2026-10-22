@@ -35,3 +35,14 @@ export function verifyPassword(password, salt, expectedHash) {
 export function generateSessionToken() {
   return crypto.randomBytes(32).toString("hex");
 }
+
+/**
+ * Generates an easy-to-record emergency recovery key.
+ * Example: DASPAR-7A4B-9F2E
+ */
+export function generateRecoveryKey() {
+  const part1 = crypto.randomBytes(2).toString("hex").toUpperCase();
+  const part2 = crypto.randomBytes(2).toString("hex").toUpperCase();
+  return `DASPAR-${part1}-${part2}`;
+}
+

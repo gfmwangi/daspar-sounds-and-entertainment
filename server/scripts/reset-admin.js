@@ -13,6 +13,15 @@ async function runReset() {
 
   await db.init();
 
+  if (args.includes("--unlock-setup")) {
+    await db.unlockSetup();
+    console.log("[Success] One-time setup wizard has been unlocked!");
+    console.log("The client can now visit /admin/setup.html to configure their administrator credentials.");
+    console.log("--------------------------------------------------");
+    return;
+  }
+
+
   let admin = db.getAdminByEmail(targetEmail);
   const salt = generateSalt();
   const passwordHash = hashPassword(newPassword, salt);

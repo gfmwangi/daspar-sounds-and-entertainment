@@ -18,6 +18,77 @@ const COOKIE_OPTIONS = {
 };
 
 /**
+ * GET /api/admin/setup/status
+ * Check if the one-time administrator setup has already been completed.
+ */
+router.get("/setup/status", (req, res) => {
+  res.json({
+    setupCompleted: db.isSetupCompleted(),
+  });
+});
+
+/**
+ * POST /api/admin/setup
+ * Complete first-time personalized administrator setup.
+ * Locks permanently once invoked.
+ */
+router.post("/setup", loginLimiter, async (req, res) => {
+  try {
+    const { email, password, name } = req.body || {};
+
+    if (db.isSetupCompleted()) {
+      return res.status(403).json({
+        error: "Setup has already been completed. Please sign in with your administrator account.",
+      });
+    }
+
+    const result = await db.completeSetup({ email, password, name });
+    const session = await db.createSession(result.email);
+    res.cookie(COOKIE_NAME, session.token, COOKIE_OPTIONS);
+
+    res.json({
+      success: true,
+      message: "Setup completed successfully.",
+      user: { email: result.email, name: result.name },
+      recoveryKey: result.recoveryKey,
+      token: session.token,
+    });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+/**
+ * POST /api/admin/recover
+ * Self-service password reset using the Emergency Recovery Key.
+ */
+router.post("/recover", loginLimiter, async (req, res) => {
+  try {
+    const { email, recoveryKey, newPassword } = req.body || {};
+
+    if (!email || !recoveryKey || !newPassword) {
+      return res.status(400).json({
+        error: "Email, Emergency Recovery Key, and new password are all required.",
+      });
+    }
+
+    const result = await db.resetPasswordWithRecoveryKey({
+      email,
+      recoveryKey,
+      newPassword,
+    });
+
+    res.json({
+      success: true,
+      message: "Password reset successfully. Please sign in with your new password.",
+      newRecoveryKey: result.newRecoveryKey,
+    });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+/**
  * POST /api/admin/session
  * Authenticate administrator credentials and create a secure session.
  */
@@ -299,4 +370,55 @@ router.get("/audit-logs", requireAdmin, (req, res) => {
   }
 });
 
+/**
+ * GET /api/admin/account
+ * View current administrator profile and emergency recovery key.
+ */
+router.get("/account", requireAdmin, (req, res) => {
+  try {
+    const profile = db.getAdminProfile(req.admin.email);
+    if (!profile) {
+      return res.status(404).json({ error: "Profile not found." });
+    }
+    res.json(profile);
+  } catch (error) {
+    res.status(500).json({ error: "Failed to load account profile", details: error.message });
+  }
+});
+
+/**
+ * PATCH /api/admin/account
+ * Update administrator email or password from the dashboard.
+ */
+router.patch("/account", requireAdmin, async (req, res) => {
+  try {
+    const { currentPassword, newEmail, newPassword } = req.body || {};
+
+    if (!currentPassword) {
+      return res.status(400).json({ error: "Current password is required to save changes." });
+    }
+
+    const updated = await db.updateAccount({
+      adminEmail: req.admin.email,
+      currentPassword,
+      newEmail,
+      newPassword,
+    });
+
+    if (newEmail && newEmail.toLowerCase() !== req.admin.email.toLowerCase()) {
+      const session = await db.createSession(updated.email);
+      res.cookie(COOKIE_NAME, session.token, COOKIE_OPTIONS);
+    }
+
+    res.json({
+      success: true,
+      message: "Account updated successfully.",
+      user: { email: updated.email, name: updated.name },
+    });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
 export default router;
+

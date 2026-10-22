@@ -43,6 +43,7 @@ export default defineConfig({
         contact: path.resolve(siteRoot, "contact.html"),
         adminLogin: path.resolve(siteRoot, "admin/login.html"),
         adminDashboard: path.resolve(siteRoot, "admin/dashboard.html"),
+        adminSetup: path.resolve(siteRoot, "admin/setup.html"),
       },
     },
   },

@@ -1,13 +1,15 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { config } from "../config.js";
-import { hashPassword, generateSalt, generateSessionToken } from "../services/authService.js";
+import { hashPassword, generateSalt, generateSessionToken, generateRecoveryKey, verifyPassword } from "../services/authService.js";
+
 import { PRODUCT_CATEGORIES as SEED_CATEGORIES, PRODUCTS as SEED_PRODUCTS } from "../../client/src/data/products.js";
 
 class Database {
   constructor() {
     this.filePath = config.databaseFile;
     this.data = {
+      setupCompleted: false,
       categories: [],
       products: [],
       admins: [],
@@ -35,6 +37,7 @@ class Database {
 
     if (existingData && typeof existingData === "object") {
       this.data = {
+        setupCompleted: existingData.setupCompleted ?? false,
         categories: existingData.categories || [],
         products: existingData.products || [],
         admins: existingData.admins || [],
@@ -68,17 +71,30 @@ class Database {
     if (this.data.admins.length === 0) {
       const salt = generateSalt();
       const passwordHash = hashPassword(config.adminInitialPassword, salt);
+      const recoveryKey = generateRecoveryKey();
       this.data.admins.push({
         id: "admin-default",
+        name: "DASPAR Administrator",
         email: config.adminEmail,
         salt,
         passwordHash,
+        recoveryKey,
         role: "admin",
         createdAt: new Date().toISOString(),
+        isPersonalized: false,
       });
       shouldSave = true;
       console.log(`[Database] Initial admin created with email: ${config.adminEmail}`);
     }
+
+    // Ensure all admin records have an emergency recovery key
+    for (const admin of this.data.admins) {
+      if (!admin.recoveryKey) {
+        admin.recoveryKey = generateRecoveryKey();
+        shouldSave = true;
+      }
+    }
+
 
     // Clean expired sessions on startup
     const now = Date.now();
@@ -219,10 +235,160 @@ class Database {
   }
 
   // Admin & Sessions
+  isSetupCompleted() {
+    return Boolean(this.data.setupCompleted);
+  }
+
   getAdminByEmail(email) {
     const normalized = (email || "").trim().toLowerCase();
     return this.data.admins.find((a) => a.email.toLowerCase() === normalized) || null;
   }
+
+  getAdminProfile(email) {
+    const admin = this.getAdminByEmail(email);
+    if (!admin) return null;
+    return {
+      email: admin.email,
+      name: admin.name || "Administrator",
+      recoveryKey: admin.recoveryKey || null,
+      createdAt: admin.createdAt,
+    };
+  }
+
+  async completeSetup({ email, password, name }) {
+    if (this.data.setupCompleted) {
+      throw new Error("Setup has already been completed. Please sign in to your dashboard.");
+    }
+
+    const cleanEmail = (email || "").trim().toLowerCase();
+    const cleanName = (name || "DASPAR Administrator").trim();
+
+    if (!cleanEmail || !cleanEmail.includes("@")) {
+      throw new Error("A valid email address is required.");
+    }
+    if (!password || password.length < 8) {
+      throw new Error("Password must be at least 8 characters long.");
+    }
+
+    const salt = generateSalt();
+    const passwordHash = hashPassword(password, salt);
+    const recoveryKey = generateRecoveryKey();
+
+    let admin = this.data.admins[0];
+    if (admin) {
+      admin.name = cleanName;
+      admin.email = cleanEmail;
+      admin.salt = salt;
+      admin.passwordHash = passwordHash;
+      admin.recoveryKey = recoveryKey;
+      admin.isPersonalized = true;
+      admin.updatedAt = new Date().toISOString();
+    } else {
+      admin = {
+        id: "admin-primary",
+        name: cleanName,
+        email: cleanEmail,
+        salt,
+        passwordHash,
+        recoveryKey,
+        role: "admin",
+        createdAt: new Date().toISOString(),
+        isPersonalized: true,
+      };
+      this.data.admins.push(admin);
+    }
+
+    this.data.setupCompleted = true;
+    this.data.sessions = [];
+    await this.save();
+
+    await this.logAudit({
+      adminEmail: cleanEmail,
+      action: "ADMIN_SETUP_COMPLETED",
+      details: "Initial personalized administrator setup completed.",
+    });
+
+    return { email: cleanEmail, name: cleanName, recoveryKey };
+  }
+
+  async unlockSetup() {
+    this.data.setupCompleted = false;
+    await this.save();
+    return true;
+  }
+
+  async resetPasswordWithRecoveryKey({ email, recoveryKey, newPassword }) {
+    const cleanEmail = (email || "").trim().toLowerCase();
+    const cleanKey = (recoveryKey || "").trim().toUpperCase();
+
+    const admin = this.getAdminByEmail(cleanEmail);
+    if (!admin || !admin.recoveryKey || admin.recoveryKey.trim().toUpperCase() !== cleanKey) {
+      throw new Error("Invalid recovery key or email address.");
+    }
+
+    if (!newPassword || newPassword.length < 8) {
+      throw new Error("New password must be at least 8 characters long.");
+    }
+
+    const salt = generateSalt();
+    const passwordHash = hashPassword(newPassword, salt);
+    const newRecoveryKey = generateRecoveryKey();
+
+    admin.salt = salt;
+    admin.passwordHash = passwordHash;
+    admin.recoveryKey = newRecoveryKey;
+    admin.updatedAt = new Date().toISOString();
+
+    this.data.sessions = [];
+    await this.save();
+
+    await this.logAudit({
+      adminEmail: cleanEmail,
+      action: "RECOVERY_KEY_PASSWORD_RESET",
+      details: "Administrator password reset via Emergency Recovery Key.",
+    });
+
+    return { email: cleanEmail, newRecoveryKey };
+  }
+
+  async updateAccount({ adminEmail, currentPassword, newEmail, newPassword }) {
+    const admin = this.getAdminByEmail(adminEmail);
+    if (!admin) {
+      throw new Error("Administrator account not found.");
+    }
+
+    if (!verifyPassword(currentPassword, admin.salt, admin.passwordHash)) {
+      throw new Error("Current password is incorrect.");
+    }
+
+    if (newPassword) {
+      if (newPassword.length < 8) {
+        throw new Error("New password must be at least 8 characters long.");
+      }
+      admin.salt = generateSalt();
+      admin.passwordHash = hashPassword(newPassword, admin.salt);
+    }
+
+    if (newEmail) {
+      const cleanEmail = newEmail.trim().toLowerCase();
+      if (!cleanEmail.includes("@")) {
+        throw new Error("A valid email address is required.");
+      }
+      admin.email = cleanEmail;
+    }
+
+    admin.updatedAt = new Date().toISOString();
+    await this.save();
+
+    await this.logAudit({
+      adminEmail: admin.email,
+      action: "ADMIN_ACCOUNT_UPDATED",
+      details: "Administrator updated account details from dashboard.",
+    });
+
+    return { email: admin.email, name: admin.name || "Administrator" };
+  }
+
 
   async createSession(adminEmail, ttlHours = 24) {
     const token = generateSessionToken();

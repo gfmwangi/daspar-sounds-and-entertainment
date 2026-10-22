@@ -11,11 +11,22 @@ const photoUrl = (file = "") => {
 };
 
 /* ---------------------------------------------------------
- * 1. Admin Sign-in Page Handler
+ * 1. Admin Sign-in, Setup Wizard & Recovery Handlers
  * --------------------------------------------------------- */
 const loginForm = document.querySelector("#admin-login-form");
 if (loginForm) {
   const status = document.querySelector("#admin-login-message");
+  const setupBanner = document.querySelector("#first-time-setup-banner");
+
+  // Check if first-time setup has been completed
+  fetch("/api/admin/setup/status")
+    .then((r) => r.json())
+    .then((data) => {
+      if (data && !data.setupCompleted && setupBanner) {
+        setupBanner.hidden = false;
+      }
+    })
+    .catch(() => {});
 
   loginForm.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -23,7 +34,10 @@ if (loginForm) {
     const password = loginForm.elements.password?.value;
 
     if (!email || !password) {
-      if (status) status.textContent = "Please provide both email address and password.";
+      if (status) {
+        status.textContent = "Please provide both email address and password.";
+        status.style.color = "#dc2626";
+      }
       return;
     }
 
@@ -44,6 +58,12 @@ if (loginForm) {
 
       if (response.ok && result.authenticated) {
         if (status) status.textContent = "Sign-in successful. Loading dashboard...";
+        localStorage.setItem("daspar_admin_active", "true");
+        sessionStorage.setItem("daspar_admin_active", "true");
+        if (result.user?.email) {
+          localStorage.setItem("daspar_admin_email", result.user.email);
+          sessionStorage.setItem("daspar_admin_email", result.user.email);
+        }
         window.location.href = `${import.meta.env.BASE_URL}admin/dashboard.html`;
       } else {
         if (status) {
@@ -58,7 +78,200 @@ if (loginForm) {
       }
     }
   });
+
+  // Emergency Recovery Dialog Handlers
+  const openRecoverBtn = document.querySelector("#open-recover-btn");
+  const closeRecoverBtn = document.querySelector("#close-recover-btn");
+  const recoveryDialog = document.querySelector("#recovery-dialog");
+  const recoveryForm = document.querySelector("#recovery-form");
+  const recoveryStatusMsg = document.querySelector("#recovery-status-msg");
+
+  openRecoverBtn?.addEventListener("click", () => {
+    recoveryForm?.reset();
+    if (recoveryStatusMsg) recoveryStatusMsg.textContent = "";
+    recoveryDialog?.showModal();
+  });
+
+  closeRecoverBtn?.addEventListener("click", () => {
+    recoveryDialog?.close();
+  });
+
+  recoveryDialog?.addEventListener("click", (e) => {
+    if (e.target === recoveryDialog) recoveryDialog.close();
+  });
+
+  recoveryForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const email = recoveryForm.elements.email?.value.trim();
+    const recoveryKey = recoveryForm.elements.recoveryKey?.value.trim().toUpperCase();
+    const newPassword = recoveryForm.elements.newPassword?.value;
+    const confirmPassword = recoveryForm.elements.confirmPassword?.value;
+
+    if (!email || !recoveryKey || !newPassword) {
+      if (recoveryStatusMsg) {
+        recoveryStatusMsg.textContent = "Please fill in all fields.";
+        recoveryStatusMsg.style.color = "#dc2626";
+      }
+      return;
+    }
+
+    if (newPassword.length < 8) {
+      if (recoveryStatusMsg) {
+        recoveryStatusMsg.textContent = "New password must be at least 8 characters.";
+        recoveryStatusMsg.style.color = "#dc2626";
+      }
+      return;
+    }
+
+    if (newPassword !== confirmPassword) {
+      if (recoveryStatusMsg) {
+        recoveryStatusMsg.textContent = "Passwords do not match.";
+        recoveryStatusMsg.style.color = "#dc2626";
+      }
+      return;
+    }
+
+    if (recoveryStatusMsg) {
+      recoveryStatusMsg.textContent = "Verifying recovery key and setting password...";
+      recoveryStatusMsg.style.color = "#0369a1";
+    }
+
+    try {
+      const res = await fetch("/api/admin/recover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, recoveryKey, newPassword }),
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (res.ok && data.success) {
+        if (recoveryStatusMsg) {
+          recoveryStatusMsg.textContent = "Password updated! You can now sign in.";
+          recoveryStatusMsg.style.color = "#16a34a";
+        }
+        setTimeout(() => {
+          recoveryDialog?.close();
+          if (loginForm.elements.email) loginForm.elements.email.value = email;
+          if (loginForm.elements.password) loginForm.elements.password.focus();
+        }, 1200);
+      } else {
+        if (recoveryStatusMsg) {
+          recoveryStatusMsg.textContent = data.error || "Password reset failed.";
+          recoveryStatusMsg.style.color = "#dc2626";
+        }
+      }
+    } catch {
+      if (recoveryStatusMsg) {
+        recoveryStatusMsg.textContent = "Network error. Make sure the backend server is running.";
+        recoveryStatusMsg.style.color = "#dc2626";
+      }
+    }
+  });
 }
+
+// 1B. One-Time Setup Wizard Handler
+const setupForm = document.querySelector("#admin-setup-form");
+if (setupForm) {
+  const status = document.querySelector("#setup-message");
+  const formContainer = document.querySelector("#setup-form-container");
+  const successCard = document.querySelector("#setup-success-card");
+  const displayKey = document.querySelector("#display-recovery-key");
+  const copyBtn = document.querySelector("#copy-recovery-key-btn");
+
+  // Check if setup was already completed
+  fetch("/api/admin/setup/status")
+    .then((r) => r.json())
+    .then((data) => {
+      if (data && data.setupCompleted) {
+        if (status) {
+          status.textContent = "Setup has already been completed. Redirecting to login...";
+          status.style.color = "#dc2626";
+        }
+        setTimeout(() => {
+          window.location.href = `${import.meta.env.BASE_URL}admin/login.html`;
+        }, 1500);
+      }
+    })
+    .catch(() => {});
+
+  setupForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = setupForm.elements.name?.value.trim();
+    const email = setupForm.elements.email?.value.trim();
+    const password = setupForm.elements.password?.value;
+    const confirmPassword = setupForm.elements.confirmPassword?.value;
+
+    if (!email || !password) {
+      if (status) {
+        status.textContent = "Email address and password are required.";
+        status.style.color = "#dc2626";
+      }
+      return;
+    }
+
+    if (password.length < 8) {
+      if (status) {
+        status.textContent = "Password must be at least 8 characters long.";
+        status.style.color = "#dc2626";
+      }
+      return;
+    }
+
+    if (password !== confirmPassword) {
+      if (status) {
+        status.textContent = "Passwords do not match.";
+        status.style.color = "#dc2626";
+      }
+      return;
+    }
+
+    if (status) {
+      status.textContent = "Completing setup and initializing administrator credentials...";
+      status.style.color = "#0369a1";
+    }
+
+    try {
+      const res = await fetch("/api/admin/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ name, email, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (res.ok && data.success) {
+        localStorage.setItem("daspar_admin_active", "true");
+        sessionStorage.setItem("daspar_admin_active", "true");
+        if (data.user?.email) {
+          localStorage.setItem("daspar_admin_email", data.user.email);
+          sessionStorage.setItem("daspar_admin_email", data.user.email);
+        }
+        if (displayKey) displayKey.textContent = data.recoveryKey;
+        if (formContainer) formContainer.hidden = true;
+        if (successCard) successCard.hidden = false;
+      } else {
+        if (status) {
+          status.textContent = data.error || "Setup failed. Please try again.";
+          status.style.color = "#dc2626";
+        }
+      }
+    } catch {
+      if (status) {
+        status.textContent = "Cannot connect to backend server. Make sure port 5000 is running.";
+        status.style.color = "#dc2626";
+      }
+    }
+  });
+
+  copyBtn?.addEventListener("click", () => {
+    if (displayKey?.textContent) {
+      navigator.clipboard.writeText(displayKey.textContent);
+      copyBtn.textContent = "Copied!";
+      setTimeout(() => { copyBtn.textContent = "Copy"; }, 2000);
+    }
+  });
+}
+
 
 /* ---------------------------------------------------------
  * 2. Admin Dashboard Handler
@@ -164,6 +377,12 @@ if (body) {
       const data = await res.json().catch(() => ({}));
 
       if (data.authenticated) {
+        localStorage.setItem("daspar_admin_active", "true");
+        sessionStorage.setItem("daspar_admin_active", "true");
+        if (data.user?.email) {
+          localStorage.setItem("daspar_admin_email", data.user.email);
+          sessionStorage.setItem("daspar_admin_email", data.user.email);
+        }
         if (userNameEl) userNameEl.textContent = data.user?.email || "Administrator";
         if (userAvatarEl) userAvatarEl.textContent = (data.user?.email?.[0] || "A").toUpperCase();
         if (statusBanner) {
@@ -175,6 +394,10 @@ if (body) {
         }
         await loadDashboardData();
       } else {
+        localStorage.removeItem("daspar_admin_active");
+        localStorage.removeItem("daspar_admin_email");
+        sessionStorage.removeItem("daspar_admin_active");
+        sessionStorage.removeItem("daspar_admin_email");
         // Not authenticated; redirect to login
         window.location.href = `${import.meta.env.BASE_URL}admin/login.html`;
       }
@@ -195,6 +418,10 @@ if (body) {
     try {
       await fetch("/api/admin/session", { method: "DELETE", credentials: "include" });
     } finally {
+      localStorage.removeItem("daspar_admin_active");
+      localStorage.removeItem("daspar_admin_email");
+      sessionStorage.removeItem("daspar_admin_active");
+      sessionStorage.removeItem("daspar_admin_email");
       window.location.href = `${import.meta.env.BASE_URL}admin/login.html`;
     }
   });
@@ -386,6 +613,113 @@ if (body) {
       }
     }
   });
+
+  // 2B. Account Settings Handler
+  const dashboardRecoveryKeyEl = document.querySelector("#dashboard-recovery-key");
+  const dashboardCopyKeyBtn = document.querySelector("#dashboard-copy-key-btn");
+  const accountEmailInput = document.querySelector("#account-email");
+  const accountForm = document.querySelector("#admin-account-form");
+  const accountFormStatus = document.querySelector("#account-form-status");
+
+  async function loadAccountProfile() {
+    try {
+      const res = await fetch("/api/admin/account", { credentials: "include" });
+      if (res.ok) {
+        const profile = await res.json();
+        if (dashboardRecoveryKeyEl) {
+          dashboardRecoveryKeyEl.textContent = profile.recoveryKey || "No key registered";
+        }
+        if (accountEmailInput) {
+          accountEmailInput.value = profile.email || "";
+        }
+      }
+    } catch {
+      // offline
+    }
+  }
+
+  dashboardCopyKeyBtn?.addEventListener("click", () => {
+    if (dashboardRecoveryKeyEl?.textContent) {
+      navigator.clipboard.writeText(dashboardRecoveryKeyEl.textContent);
+      dashboardCopyKeyBtn.textContent = "Copied!";
+      setTimeout(() => { dashboardCopyKeyBtn.textContent = "Copy Key"; }, 2000);
+    }
+  });
+
+  accountForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const newEmail = accountForm.elements.newEmail?.value.trim();
+    const currentPassword = accountForm.elements.currentPassword?.value;
+    const newPassword = accountForm.elements.newPassword?.value;
+    const confirmPassword = accountForm.elements.confirmPassword?.value;
+
+    if (!currentPassword) {
+      if (accountFormStatus) {
+        accountFormStatus.textContent = "Current password is required to save changes.";
+        accountFormStatus.style.color = "#dc2626";
+      }
+      return;
+    }
+
+    if (newPassword) {
+      if (newPassword.length < 8) {
+        if (accountFormStatus) {
+          accountFormStatus.textContent = "New password must be at least 8 characters long.";
+          accountFormStatus.style.color = "#dc2626";
+        }
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        if (accountFormStatus) {
+          accountFormStatus.textContent = "New passwords do not match.";
+          accountFormStatus.style.color = "#dc2626";
+        }
+        return;
+      }
+    }
+
+    if (accountFormStatus) {
+      accountFormStatus.textContent = "Saving account updates...";
+      accountFormStatus.style.color = "#0369a1";
+    }
+
+    try {
+      const res = await fetch("/api/admin/account", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ currentPassword, newEmail, newPassword }),
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (res.ok && data.success) {
+        if (accountFormStatus) {
+          accountFormStatus.textContent = "Account settings updated successfully!";
+          accountFormStatus.style.color = "#15803d";
+        }
+        accountForm.elements.currentPassword.value = "";
+        if (accountForm.elements.newPassword) accountForm.elements.newPassword.value = "";
+        if (accountForm.elements.confirmPassword) accountForm.elements.confirmPassword.value = "";
+        if (userNameEl && data.user?.email) {
+          userNameEl.textContent = data.user.email;
+        }
+        await loadAccountProfile();
+      } else {
+        if (accountFormStatus) {
+          accountFormStatus.textContent = data.error || "Failed to update account.";
+          accountFormStatus.style.color = "#dc2626";
+        }
+      }
+    } catch {
+      if (accountFormStatus) {
+        accountFormStatus.textContent = "Network error. Make sure server is running.";
+        accountFormStatus.style.color = "#dc2626";
+      }
+    }
+  });
+
+  // Call profile loader when session is confirmed
+  loadAccountProfile();
 }
 
 /* ---------------------------------------------------------
@@ -400,7 +734,11 @@ function showView(name, navName = name) {
   document.querySelectorAll("[data-admin-nav]").forEach((link) => link.classList.toggle("is-active", link.dataset.adminNav === navName));
   if (name === "overview" || name === "products") window.location.hash = "overview";
   if (name === "add") window.location.hash = "add-product";
+  if (name === "account") {
+    window.location.hash = "account";
+  }
 }
+
 
 document.querySelectorAll("[data-admin-nav]").forEach((link) => {
   link.addEventListener("click", (event) => {

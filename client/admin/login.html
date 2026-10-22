@@ -39,19 +39,64 @@
       <section class="admin-login-panel" aria-labelledby="admin-login-title">
         <div class="admin-login-card">
           <a class="admin-back-link" href="%BASE_URL%">← Back to website</a>
-          <p class="eyebrow">ADMIN ACCESS PREVIEW</p>
-          <h2 id="admin-login-title">Admin sign-in preview</h2>
-          <p class="admin-muted">This screen is for design review only. It does not sign users in or protect the dashboard.</p>
-          <aside class="prototype-warning" role="note" aria-label="Preview mode notice"><span class="prototype-warning__icon" aria-hidden="true">!</span><p><strong>Preview Mode — Not for Real Business Use.</strong> Secure authentication has not been implemented, and product changes may not be saved permanently. Do not enter real passwords or sensitive information.</p></aside>
+          <p class="eyebrow">PORTAL ACCESS</p>
+          <h2 id="admin-login-title">Administrator Sign-in</h2>
+          <p class="admin-muted">Sign in to manage product listings, availability status, and customer inquiries.</p>
+
           <form id="admin-login-form" autocomplete="off" novalidate>
-            <div class="form-field"><label for="admin-email">Email address</label><input id="admin-email" name="email" type="email" autocomplete="off" placeholder="name@example.com" aria-describedby="admin-login-message"></div>
-            <div class="form-field"><label for="admin-password">Password</label><input id="admin-password" name="password" type="password" autocomplete="off" placeholder="Enter password" aria-describedby="admin-login-message"></div>
+            <div class="form-field">
+              <label for="admin-email">Email address</label>
+              <input id="admin-email" name="email" type="email" autocomplete="off" placeholder="name@daspar.co.ke" required aria-describedby="admin-login-message">
+            </div>
+            <div class="form-field">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <label for="admin-password">Password</label>
+                <button type="button" id="open-recover-btn" style="background:none;border:none;color:#0284c7;font-size:12px;font-weight:600;cursor:pointer;padding:0;">Forgot password?</button>
+              </div>
+              <input id="admin-password" name="password" type="password" autocomplete="off" placeholder="Enter your password" required aria-describedby="admin-login-message">
+            </div>
             <button class="button button--primary button--full" type="submit">Sign in to Dashboard <span aria-hidden="true">→</span></button>
             <p class="form-status" id="admin-login-message" role="status" aria-live="polite"></p>
           </form>
-          <div class="admin-demo-link"><span>ADMINISTRATION</span><a href="%BASE_URL%admin/dashboard.html">Open admin dashboard ↗</a></div>
+
+          <div id="first-time-setup-banner" hidden style="margin-top:1.5rem;padding:0.875rem;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;">
+            <p style="font-size:12px;color:#1e40af;margin:0 0 0.5rem 0;font-weight:600;">First time launching your website?</p>
+            <a href="%BASE_URL%admin/setup.html" class="button button--small button--primary" style="display:inline-block;text-align:center;width:100%;">Complete Owner Setup Wizard ↗</a>
+          </div>
         </div>
       </section>
     </main>
+
+    <!-- Emergency Recovery Dialog Modal -->
+    <dialog class="confirm-dialog" id="recovery-dialog" aria-labelledby="recovery-title" style="max-width:440px;text-align:left;">
+      <h2 id="recovery-title" style="font-size:1.25rem;margin-bottom:0.25rem;">Reset Administrator Password</h2>
+      <p style="font-size:13px;color:#64748b;margin-bottom:1rem;">Enter your administrator email and your secret Emergency Recovery Key to set a new password.</p>
+
+      <form id="recovery-form" novalidate>
+        <div class="form-field" style="margin-bottom:0.75rem;">
+          <label for="recover-email">Administrator email</label>
+          <input id="recover-email" name="email" type="email" placeholder="owner@daspar.co.ke" required>
+        </div>
+        <div class="form-field" style="margin-bottom:0.75rem;">
+          <label for="recover-key">Emergency Recovery Key</label>
+          <input id="recover-key" name="recoveryKey" type="text" placeholder="DASPAR-XXXX-XXXX" required style="font-family:monospace;letter-spacing:1px;text-transform:uppercase;">
+        </div>
+        <div class="form-field" style="margin-bottom:0.75rem;">
+          <label for="recover-new-password">New password</label>
+          <input id="recover-new-password" name="newPassword" type="password" placeholder="At least 8 characters" minlength="8" required>
+        </div>
+        <div class="form-field" style="margin-bottom:1rem;">
+          <label for="recover-confirm-password">Confirm new password</label>
+          <input id="recover-confirm-password" name="confirmPassword" type="password" placeholder="Re-enter new password" required>
+        </div>
+
+        <p class="form-status" id="recovery-status-msg" role="status" aria-live="polite" style="margin-bottom:0.75rem;"></p>
+
+        <div style="display:flex;gap:0.75rem;justify-content:flex-end;">
+          <button class="button button--outline" type="button" id="close-recover-btn">Cancel</button>
+          <button class="button button--primary" type="submit">Set New Password</button>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>

@@ -40,12 +40,13 @@
         <a class="admin-side-link is-active" href="#overview" data-admin-nav="overview"><span aria-hidden="true">▦</span> Overview</a>
         <a class="admin-side-link" href="#products" data-admin-nav="products"><span aria-hidden="true">◫</span> Products</a>
         <a class="admin-side-link" href="#add-product" data-admin-nav="add"><span aria-hidden="true">＋</span> Add product</a>
+        <a class="admin-side-link" href="#account" data-admin-nav="account"><span aria-hidden="true">⚙</span> Account Settings</a>
         <div class="admin-sidebar__bottom">
           <a class="admin-side-link" href="%BASE_URL%"><span aria-hidden="true">↗</span> View public site</a>
         </div>
       </aside>
       <main class="admin-main" id="admin-main">
-        <aside class="admin-prototype-banner" id="admin-prototype-banner" role="note"><strong>Preview Mode — Not for Real Business Use.</strong> This dashboard is publicly accessible by URL and is not protected by secure authentication. Product changes may not be saved permanently. Do not enter real passwords or sensitive information.</aside>
+        <aside class="admin-prototype-banner" id="admin-prototype-banner" role="status" style="background:#0284c7;color:#ffffff;border-color:#0369a1;"><strong>Connected to Live Database.</strong> Authenticated administrator session active.</aside>
         <section class="admin-view is-visible" id="overview-view" data-admin-view="overview" aria-labelledby="dashboard-title">
           <div class="admin-page-heading">
             <div>
@@ -55,7 +56,6 @@
             </div>
             <button class="button button--primary" type="button" data-open-add>＋ Add product</button>
           </div>
-          <p class="admin-sample-note"><strong>Sample data</strong> — Counts below reflect this demonstration catalogue, not a live business system.</p>
           <div class="dashboard-stats">
             <article class="dashboard-stat"><span>CATALOGUE PRODUCTS</span><strong data-stat-products>30</strong><small>Sample product listings</small></article>
             <article class="dashboard-stat"><span>AVAILABLE LISTINGS</span><strong data-stat-stock>30</strong><small>Sample available products</small></article>
@@ -95,6 +95,60 @@
             <div class="admin-form-actions"><button class="button button--outline" type="button" data-back-overview>Cancel</button><button class="button button--primary" type="submit">Save product</button></div>
             <p class="form-status" id="admin-form-status" role="status" aria-live="polite"></p>
           </form>
+        </section>
+        <section class="admin-view" id="account-view" data-admin-view="account" aria-labelledby="account-title" hidden>
+          <div class="admin-page-heading">
+            <div>
+              <p class="eyebrow">SECURITY &amp; PROFILE</p>
+              <h1 id="account-title">Account Settings</h1>
+              <p class="admin-muted">Manage your administrator credentials, email address, and emergency recovery access.</p>
+            </div>
+            <button class="button button--outline" type="button" data-back-overview>← Back to overview</button>
+          </div>
+
+          <!-- Emergency Recovery Key Card -->
+          <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:12px;padding:1.5rem;margin-bottom:2rem;max-width:680px;">
+            <p class="eyebrow" style="color:#0369a1;margin-bottom:0.25rem;">ACCOUNT RECOVERY</p>
+            <h3 style="font-size:1.15rem;margin:0 0 0.5rem 0;">Emergency Recovery Key</h3>
+            <p style="font-size:13px;color:#475569;margin-bottom:1rem;">If you ever forget your password, you can use this key to regain access to your dashboard at any time.</p>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <code id="dashboard-recovery-key" style="font-size:16px;font-weight:700;color:#0f172a;background:#ffffff;padding:8px 16px;border-radius:6px;border:1px solid #94a3b8;flex:1;text-align:center;letter-spacing:1px;">Loading key...</code>
+              <button class="button button--small button--outline" type="button" id="dashboard-copy-key-btn">Copy Key</button>
+            </div>
+          </div>
+
+          <!-- Change Credentials Form -->
+          <div class="admin-panel" style="max-width:680px;">
+            <div class="admin-panel__heading">
+              <div>
+                <h2>Change Credentials</h2>
+                <p>Update your administrator email or set a new password.</p>
+              </div>
+            </div>
+            <form id="admin-account-form" novalidate style="padding:1.5rem;">
+              <div class="form-field" style="margin-bottom:1rem;">
+                <label for="account-email">Administrator email address</label>
+                <input id="account-email" name="newEmail" type="email" placeholder="owner@daspar.co.ke">
+              </div>
+              <div class="form-field" style="margin-bottom:1rem;">
+                <label for="account-current-password">Current password <span aria-hidden="true">*</span></label>
+                <input id="account-current-password" name="currentPassword" type="password" placeholder="Required to save changes" required>
+              </div>
+              <div class="form-field" style="margin-bottom:1rem;">
+                <label for="account-new-password">New password (optional)</label>
+                <input id="account-new-password" name="newPassword" type="password" placeholder="Leave blank to keep existing password" minlength="8">
+              </div>
+              <div class="form-field" style="margin-bottom:1.5rem;">
+                <label for="account-confirm-password">Confirm new password</label>
+                <input id="account-confirm-password" name="confirmPassword" type="password" placeholder="Re-enter new password">
+              </div>
+
+              <div class="admin-form-actions" style="margin-top:0;">
+                <button class="button button--primary" type="submit">Save Account Changes</button>
+              </div>
+              <p class="form-status" id="account-form-status" role="status" aria-live="polite" style="margin-top:1rem;"></p>
+            </form>
+          </div>
         </section>
       </main>
     </div>
