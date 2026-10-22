@@ -13,17 +13,17 @@
     "build:static": "node scripts/render-catalogue.mjs && vite --config vite.config.js build",
     "build:pages": "node scripts/build-pages.mjs",
     "preview:static": "vite --config vite.config.js preview --host 0.0.0.0 --port ${PORT:-3000} --strictPort",
-    "admin:reset": "node server/scripts/reset-admin.js"
+    "admin:reset": "node server/scripts/reset-admin.js",
+    "postinstall": "pnpm run build"
   },
   "dependencies": {
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "multer": "^1.4.5-lts.1"
-  },
-  "devDependencies": {
+    "multer": "^1.4.5-lts.1",
     "vite": "^7.1.7"
   },
+  "devDependencies": {},
   "packageManager": "pnpm@10.18.0"
 }

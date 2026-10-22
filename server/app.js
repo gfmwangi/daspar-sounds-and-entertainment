@@ -49,15 +49,25 @@ export function createApp() {
 
   // Serve static production build if it exists (for unified hosting on Render, Railway, etc.)
   if (fs.existsSync(config.staticDir)) {
-    app.use(express.static(config.staticDir));
+    app.use(express.static(config.staticDir, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith(".html")) {
+          res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+          res.setHeader("Pragma", "no-cache");
+          res.setHeader("Expires", "0");
+        }
+      },
+    }));
 
     // Handle HTML subpaths without .html if needed
     app.get("*", (req, res, next) => {
       if (req.path.startsWith("/api/")) return next();
       const possibleFile = path.resolve(config.staticDir, `${req.path.replace(/^\//, "")}.html`);
       if (fs.existsSync(possibleFile)) {
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
         return res.sendFile(possibleFile);
       }
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       res.sendFile(path.resolve(config.staticDir, "index.html"));
     });
   }
