@@ -8,6 +8,7 @@ if (form) {
     { input: form.elements.message, error: document.querySelector("#message-error"), label: "Message" },
   ];
   const submitButton = form.querySelector('button[type="submit"]');
+  let submitting = false;
 
   function validate(field) {
     const value = field.input.value.trim();
@@ -17,14 +18,6 @@ if (form) {
     field.error.textContent = message;
     field.input.setAttribute("aria-invalid", String(Boolean(message)));
     return !message;
-  }
-
-  function openEmailDraft({ name, email, subject, message }) {
-    const body = [`Name: ${name}`, `Email: ${email}`, "", message].join("\n");
-    const draftUrl = `mailto:dasparent@outlook.com?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
-    status.textContent = "No inquiry was saved to the website. Opening an email draft for you to review and send.";
-    status.style.color = "inherit";
-    window.location.href = draftUrl;
   }
 
   fields.forEach(({ input, error }) => {
@@ -38,6 +31,7 @@ if (form) {
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (submitting) return;
     status.textContent = "";
     const invalidFields = fields.filter((field) => !validate(field));
     if (invalidFields.length) {
@@ -56,40 +50,36 @@ if (form) {
 
     status.textContent = "Submitting your inquiry...";
     status.style.color = "var(--color-primary, #0369a1)";
+    submitting = true;
     if (submitButton) submitButton.disabled = true;
 
-    let response;
     try {
-      response = await fetch("/api/contact-inquiries", {
+      const response = await fetch("/api/contact-inquiries", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(inquiry),
         cache: "no-store",
       });
+      const isJson = /application\/json/i.test(response.headers.get("content-type") || "");
+      const result = isJson ? await response.json().catch(() => ({})) : {};
+      if (!response.ok || result.success !== true) {
+        const message = response.status === 429 && Number.isFinite(result.retryAfter)
+          ? `${result.message || "Too many contact submissions."} Please try again in about ${Math.max(1, Math.ceil(result.retryAfter / 60))} minute(s).`
+          : result.message || result.error || "Sorry, we couldn't send your inquiry. Please try again or contact DASPAR by phone or WhatsApp.";
+        status.textContent = message;
+        status.style.color = "#dc2626";
+        return;
+      }
+
+      status.textContent = result.message || "Thank you. DASPAR's email service accepted your inquiry for sending.";
+      status.style.color = "#15803d";
+      form.reset();
     } catch {
-      openEmailDraft(inquiry);
-      if (submitButton) submitButton.disabled = false;
-      return;
-    }
-
-    const isJson = /application\/json/i.test(response.headers.get("content-type") || "");
-    if (!isJson) {
-      openEmailDraft(inquiry);
-      if (submitButton) submitButton.disabled = false;
-      return;
-    }
-
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      status.textContent = result.error || "The server did not confirm that your inquiry was saved. No email draft was opened.";
+      status.textContent = "Sorry, we couldn't confirm that your inquiry was sent. Please try again or contact DASPAR by phone or WhatsApp.";
       status.style.color = "#dc2626";
+    } finally {
+      submitting = false;
       if (submitButton) submitButton.disabled = false;
-      return;
     }
-
-    status.textContent = result.message || "Your inquiry was saved. The website did not provide an email-delivery result.";
-    status.style.color = "#15803d";
-    form.reset();
-    if (submitButton) submitButton.disabled = false;
   });
 }

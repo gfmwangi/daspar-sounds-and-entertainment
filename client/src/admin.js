@@ -101,8 +101,7 @@ const setupForm = document.querySelector("#admin-setup-form");
 if (setupForm) {
   const note = document.querySelector("#admin-setup-runtime-note");
   const status = document.querySelector("#admin-setup-message");
-  const keyCard = document.querySelector("#setup-recovery-key-card");
-  const keyValue = document.querySelector("#setup-recovery-key");
+  const tokenInput = setupForm.elements.setupAuthorizationToken;
   const controls = [...setupForm.querySelectorAll("input, button")];
   const onGitHubPages = window.location.hostname.toLowerCase().endsWith(".github.io");
   controls.forEach((control) => { control.disabled = true; });
@@ -118,7 +117,7 @@ if (setupForm) {
         return;
       }
       controls.forEach((control) => { control.disabled = false; });
-      if (note) note.textContent = "Setup is available for the first administrator only. After completion, this page will remain locked.";
+      if (note) note.textContent = "Enter the private authorization token to continue with first-time setup.";
     }).catch(() => {
       if (note) { note.dataset.state = "unavailable"; note.textContent = "The setup service is unavailable. Credential fields remain disabled; no details were submitted."; }
     });
@@ -127,9 +126,12 @@ if (setupForm) {
   setupForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (onGitHubPages || controls.some((control) => control.disabled)) return;
+    const setupAuthorizationToken = String(tokenInput?.value || "").trim();
+    if (tokenInput) tokenInput.value = "";
     const email = String(setupForm.elements.email.value || "").trim();
     const password = String(setupForm.elements.password.value || "");
     const confirmPassword = String(setupForm.elements.confirmPassword.value || "");
+    if (!setupAuthorizationToken) { if (status) status.textContent = "Enter the setup authorization token provided to the business owner."; return; }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { if (status) status.textContent = "Enter a valid administrator email address."; return; }
     if (password.length < 12 || password.length > 128) { if (status) status.textContent = "Use a password between 12 and 128 characters."; return; }
     if (password !== confirmPassword) { if (status) status.textContent = "The passwords do not match."; return; }
@@ -138,32 +140,24 @@ if (setupForm) {
     try {
       const response = await fetch("/api/admin/setup", {
         method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
-        body: JSON.stringify({ email, password, confirmPassword }),
+        body: JSON.stringify({ setupAuthorizationToken, email, password, confirmPassword }),
       });
       const result = await response.json().catch(() => ({}));
+      if (response.status === 409 && result.setupComplete === true) {
+        window.location.replace(`${import.meta.env.BASE_URL}admin/login.html`);
+        return;
+      }
       if (!response.ok) throw new Error(result.error || "First-time setup could not be completed.");
-      if (keyValue) keyValue.textContent = result.recoveryKey || "Sign in and open Account Settings to retrieve your recovery key.";
+      setupForm.reset();
       setupForm.hidden = true;
-      if (keyCard) keyCard.hidden = false;
-      if (note) note.textContent = "Administrator setup is complete and permanently locked.";
-      if (status) status.textContent = result.message || "Setup is complete. Save the emergency recovery key before continuing.";
+      if (note) note.textContent = `${result.message || "Administrator account created."} Redirecting to sign-in…`;
+      setTimeout(() => window.location.replace(`${import.meta.env.BASE_URL}admin/login.html`), 1500);
     } catch (error) {
       if (status) status.textContent = error.message || "Setup failed. No account change was confirmed.";
       controls.forEach((control) => { control.disabled = false; });
     }
   });
 
-  document.querySelector("[data-copy-setup-key]")?.addEventListener("click", async () => {
-    const key = keyValue?.textContent || "";
-    const copyStatus = document.querySelector("#setup-key-copy-status");
-    try {
-      if (!key.startsWith("DASPAR-")) throw new Error("Sign in and retrieve your key from Account Settings.");
-      await navigator.clipboard.writeText(key);
-      if (copyStatus) copyStatus.textContent = "Recovery key copied. Store it somewhere private.";
-    } catch (error) {
-      if (copyStatus) copyStatus.textContent = error.message || "Clipboard access failed. Select and copy the key manually.";
-    }
-  });
 }
 
 /* ---------------------------------------------------------
@@ -201,6 +195,12 @@ if (body) {
   const recoveryKeyRotateForm = document.querySelector("#admin-recovery-key-rotate-form");
   const recoveryKeyCopyButton = document.querySelector("[data-copy-dashboard-key]");
   const recoveryKeyHideButton = document.querySelector("[data-hide-dashboard-key]");
+  const currentImages = document.querySelector("#current-product-images");
+  const cleanupStatus = document.querySelector("#image-cleanup-status");
+  const cleanupList = document.querySelector("#image-cleanup-list");
+  const cleanupRetryButton = document.querySelector("#retry-image-cleanup");
+  const photoInput = document.querySelector("#product-photo");
+  const selectedPhotoStatus = document.querySelector("#selected-photo-status");
 
   // Populate category select dropdown
   const categorySelect = document.querySelector("#product-category");
@@ -222,6 +222,70 @@ if (body) {
       cats.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.label)}</option>`).join("");
   }
   updateCategoryDropdown(liveCategories);
+  photoInput?.addEventListener("change", () => {
+    const names = [...(photoInput.files || [])].map((file) => file.name);
+    if (selectedPhotoStatus) selectedPhotoStatus.textContent = names.length ? `New photos selected: ${names.join(", ")}` : "No new photos selected.";
+  });
+
+  function renderProductImages(images) {
+    if (!currentImages) return;
+    currentImages.innerHTML = images.length ? images.map((image) => `
+      <article class="admin-product-image">
+        <img src="${escapeHtml(photoUrl(image.assetUrl))}" alt="Product image${image.primary ? ", primary image" : ""}" loading="lazy">
+        <div><strong>${image.primary ? "Primary image" : "Product image"}</strong><button class="icon-action icon-action--danger" type="button" data-remove-product-image="${escapeHtml(image.assetUrl)}">Remove image</button></div>
+      </article>`).join("") : '<p class="admin-muted">No current images. The first new image selected will become the primary image.</p>';
+  }
+
+  async function loadProductImages(productId) {
+    if (!currentImages) return;
+    currentImages.innerHTML = '<p class="admin-muted">Loading current images…</p>';
+    try {
+      const response = await fetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, { credentials: "include", cache: "no-store" });
+      if (!response.ok) throw new Error();
+      renderProductImages(await response.json());
+    } catch {
+      currentImages.innerHTML = '<p class="admin-muted">Current images could not be loaded. Existing images will remain unless replacement photos upload successfully.</p>';
+    }
+  }
+
+  async function refreshCleanupStatus() {
+    if (!cleanupStatus) return;
+    try {
+      const response = await fetch("/api/admin/image-cleanup", { credentials: "include", cache: "no-store" });
+      if (!response.ok) throw new Error();
+      const status = await response.json();
+      const uncertainAge = status.oldestUncertainUploadAt
+        ? `; oldest uncertain upload since ${new Date(status.oldestUncertainUploadAt).toLocaleString()}`
+        : "";
+      cleanupStatus.textContent = status.count
+        ? `${status.queuedCount || 0} image(s) queued; ${status.uncertainUploads || 0} uncertain upload(s) awaiting cleanup${uncertainAge}; ${status.expiredReservations || 0} expired upload reservation(s) awaiting recovery; ${status.eligibleCount || 0} item(s) eligible now. ${status.activeReservations || 0} upload reservation(s) active.`
+        : (status.activeReservations ? `${status.activeReservations} upload reservation(s) active. No images are queued for deletion.` : "No images are waiting for cleanup.");
+      cleanupList.hidden = !status.pending?.length;
+      cleanupList.innerHTML = (status.pending || []).map((item) => `<li>${escapeHtml(item.providerPublicId)} — ${item.cleanupReason === "uncertain_upload" ? "uncertain upload" : "deletion"}; ${Number(item.attempts) || 0} attempt(s)${item.uncertainSince ? `; uncertain since ${escapeHtml(new Date(item.uncertainSince).toLocaleString())}` : ""}${item.cleanupInProgress ? "; cleanup in progress" : ""}${item.lastAttemptAt ? `; last tried ${escapeHtml(new Date(item.lastAttemptAt).toLocaleString())}` : ""}${item.retryAfter ? `; next automatic retry ${escapeHtml(new Date(item.retryAfter).toLocaleString())}` : ""}</li>`).join("");
+      cleanupRetryButton.disabled = !(status.count || status.activeReservations) || !status.configured;
+      if (status.count && !status.eligibleCount && status.nextEligibleAt) cleanupStatus.textContent += ` Next eligible cleanup: ${new Date(status.nextEligibleAt).toLocaleString()}.`;
+      if (status.count && !status.configured) cleanupStatus.textContent += " Configure Cloudinary to retry.";
+    } catch {
+      cleanupStatus.textContent = "Image cleanup status is temporarily unavailable.";
+    }
+  }
+  refreshCleanupStatus();
+  cleanupRetryButton?.addEventListener("click", async () => {
+    cleanupRetryButton.disabled = true;
+    cleanupStatus.textContent = "Retrying pending cleanup…";
+    try {
+      const response = await fetch("/api/admin/image-cleanup/retry", { method: "POST", credentials: "include" });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || "Cleanup retry could not run.");
+      await refreshCleanupStatus();
+      if (result.skipped) cleanupStatus.textContent = result.message;
+      else if (result.attempted === 0) cleanupStatus.textContent = result.message;
+      else cleanupStatus.textContent += ` ${result.attempted} attempted; ${result.completedCount} completed; ${result.failedCount} failed; ${result.deferredCount || 0} uncertain upload(s) scheduled for retry; ${result.skippedReferenced + result.skippedReserved} skipped safely.`;
+    } catch (error) {
+      cleanupStatus.textContent = error.message || "Cleanup retry could not run.";
+      cleanupRetryButton.disabled = false;
+    }
+  });
 
 
   function renderRows() {
@@ -288,6 +352,7 @@ if (body) {
     if (statPhotos) statPhotos.textContent = String(stats.totalPhotos);
     renderRows();
     renderInquiries();
+    refreshCleanupStatus();
   }
 
   function showUnavailable(message) {
@@ -354,6 +419,7 @@ if (body) {
       if (!response.ok) throw new Error(result.error || "The account change could not be saved.");
       if (status) { status.textContent = `${result.message || "Account updated."} Redirecting to sign-in…`; status.style.color = "#15803d"; }
       form.reset();
+      if (selectedPhotoStatus) selectedPhotoStatus.textContent = "No new photos selected.";
       window.setTimeout(() => window.location.replace(`${import.meta.env.BASE_URL}admin/login.html`), 900);
     } catch (error) {
       if (status) { status.textContent = error.message || "The account change could not be saved."; status.style.color = "#dc2626"; }
@@ -474,6 +540,7 @@ if (body) {
         .map((spec) => `${spec.label}: ${spec.value}`)
         .join("\n");
       document.querySelector("#product-availability").value = item.availability;
+      loadProductImages(item.id);
       if (formStatus) formStatus.textContent = "";
       return;
     }
@@ -486,6 +553,27 @@ if (body) {
         deleteDialogText.textContent = `Are you sure you want to permanently delete "${item.name}"? This action cannot be undone.`;
       }
       deleteDialog?.showModal();
+    }
+  });
+
+  currentImages?.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-remove-product-image]");
+    const productId = editingIdInput?.value.trim();
+    if (!button || !productId) return;
+    button.disabled = true;
+    try {
+      const response = await fetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, {
+        method: "DELETE", credentials: "include", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ assetUrl: button.dataset.removeProductImage }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || "Image could not be removed.");
+      renderProductImages(await (await fetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, { credentials: "include", cache: "no-store" })).json());
+      await loadDashboardData();
+      if (result.cleanupPending) await refreshCleanupStatus();
+    } catch (error) {
+      button.disabled = false;
+      if (formStatus) { formStatus.textContent = error.message || "Image could not be removed."; formStatus.style.color = "#dc2626"; }
     }
   });
 
@@ -507,7 +595,7 @@ if (body) {
         targetDeleteId = null;
         deleteDialog?.close();
         if (deletionResult.imageCleanupPending) {
-          alert("The product was deleted, but one or more stored images remain queued for cleanup. The system will retry when image management runs again.");
+          alert("The product was deleted, but one or more stored images remain queued for cleanup. The system will retry automatically.");
         }
         try {
           await loadDashboardData();
@@ -621,7 +709,7 @@ if (body) {
           formData.append("photos", photoFiles[i]);
         }
 
-        const uploadRes = await fetch(`/api/admin/products/${encodeURIComponent(savedProduct.id)}/images`, {
+        const uploadRes = await fetch(`/api/admin/products/${encodeURIComponent(savedProduct.id)}/images${editingId ? "?replace=true" : ""}`, {
           method: "POST",
           credentials: "include",
           body: formData,
@@ -641,6 +729,7 @@ if (body) {
       }
 
       form.reset();
+      renderProductImages([]);
       if (editingIdInput) editingIdInput.value = "";
       document.querySelector("#add-title").textContent = "Add a product";
 
@@ -695,6 +784,7 @@ document.querySelectorAll("[data-open-add]").forEach((button) => button.addEvent
   form?.reset();
   const editingIdInput = document.querySelector("#editing-product-id");
   if (editingIdInput) editingIdInput.value = "";
+  document.querySelector("#current-product-images")?.replaceChildren();
   const title = document.querySelector("#add-title");
   if (title) title.textContent = "Add a product";
   const status = document.querySelector("#admin-form-status");

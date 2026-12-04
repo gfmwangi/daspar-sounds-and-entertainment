@@ -6,6 +6,15 @@ import { verifyPassword } from "../server/services/authService.js";
 import { createApp } from "../server/app.js";
 import { postgresClientEnvironment } from "../server/scripts/backup-helpers.js";
 
+let databaseSafetyGuardPassed = false;
+let databaseInitialized = false;
+
+async function runDatabaseCleanupIfSafe(safetyGuardPassed, initializationCompleted, cleanup) {
+  if (!safetyGuardPassed || !initializationCompleted) return false;
+  await cleanup();
+  return true;
+}
+
 function assertDisposableDatabase() {
   const databaseUrl = new URL(config.databaseUrl);
   const databaseName = databaseUrl.pathname.replace(/^\//, "");
@@ -14,6 +23,7 @@ function assertDisposableDatabase() {
   if (config.nodeEnv !== "test" || !localHost || !testName) {
     throw new Error("Backend integration tests require NODE_ENV=test and a loopback PostgreSQL database whose name contains a separate test segment.");
   }
+  databaseSafetyGuardPassed = true;
 }
 
 function requestHeaders(origin, cookie) {
@@ -51,19 +61,42 @@ after(async () => {
   if (listener?.listening) await new Promise((resolve) => listener.close(resolve));
   restoreCloudinaryStubs();
   try {
-    if (config.nodeEnv === "test" && db.pool) {
+    await runDatabaseCleanupIfSafe(databaseSafetyGuardPassed, databaseInitialized, async () => {
+      if (config.nodeEnv !== "test" || !db.pool) return;
       await db.pool.query("DELETE FROM contact_inquiries WHERE email LIKE '%.test'").catch(() => {});
       await db.pool.query("DELETE FROM rate_limit_events").catch(() => {});
       await db.pool.query("DELETE FROM pending_cloudinary_image_deletions WHERE provider_public_id LIKE 'daspar-test/%'").catch(() => {});
-    }
+    });
   } finally {
     await db.close().catch(() => {});
   }
 });
 
+test("database cleanup is skipped when the safety guard fails", async () => {
+  let cleanupCalls = 0;
+  const cleaned = await runDatabaseCleanupIfSafe(false, true, async () => { cleanupCalls += 1; });
+  assert.equal(cleaned, false);
+  assert.equal(cleanupCalls, 0);
+});
+
+test("database cleanup is skipped when database initialization fails", async () => {
+  let cleanupCalls = 0;
+  const cleaned = await runDatabaseCleanupIfSafe(true, false, async () => { cleanupCalls += 1; });
+  assert.equal(cleaned, false);
+  assert.equal(cleanupCalls, 0);
+});
+
+test("database cleanup runs after the safety guard and initialization succeed", async () => {
+  let cleanupCalls = 0;
+  const cleaned = await runDatabaseCleanupIfSafe(true, true, async () => { cleanupCalls += 1; });
+  assert.equal(cleaned, true);
+  assert.equal(cleanupCalls, 1);
+});
+
 test("PostgreSQL-backed DASPAR API protects administrator data and reports contact delivery truthfully", async () => {
   assertDisposableDatabase();
   await db.init();
+  databaseInitialized = true;
 
   const testEmail = process.env.TEST_ADMIN_EMAIL || "";
   const testPassword = process.env.TEST_ADMIN_PASSWORD || "";
@@ -101,15 +134,43 @@ test("PostgreSQL-backed DASPAR API protects administrator data and reports conta
   assert.equal(setupStatusResponse.status, 200);
   const setupStatus = await setupStatusResponse.json();
   assert.equal(setupStatus.setupComplete, !firstSetupNeeded);
+  assert.equal("adminSetupToken" in setupStatus, false);
+  assert.equal("setupAuthorizationToken" in setupStatus, false);
   let recoveryKey = null;
   if (firstSetupNeeded) {
+    assert.match(config.adminSetupToken, /^[A-Za-z0-9_-]{43}$/, "configure a synthetic 32-byte base64url setup token in the disposable test environment");
+    const setupExpiry = Date.parse(config.adminSetupTokenExpiresAt);
+    assert.ok(Number.isFinite(setupExpiry) && setupExpiry > Date.now() && setupExpiry - Date.now() <= 14 * 24 * 60 * 60 * 1000, "configure a setup-token expiry within 14 days in the disposable test environment");
+    const setupRequest = (setupAuthorizationToken) => api("/api/admin/setup", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ setupAuthorizationToken, email: testEmail, password: testPassword, confirmPassword: testPassword }),
+    });
+    const missingToken = await setupRequest("");
+    assert.equal(missingToken.status, 403);
+    const missingTokenBody = await missingToken.json();
+    assert.equal(missingTokenBody.error, "The setup authorization is invalid or expired.");
+    assert.equal(JSON.stringify(missingTokenBody).includes(config.adminSetupToken), false);
+    await db.pool.query("DELETE FROM rate_limit_events");
+
+    const incorrectTokenBytes = Buffer.alloc(32, 0x2a);
+    if (incorrectTokenBytes.toString("base64url") === config.adminSetupToken) incorrectTokenBytes[0] ^= 0x01;
+    const incorrectToken = incorrectTokenBytes.toString("base64url");
+    const invalidToken = await setupRequest(incorrectToken);
+    assert.equal(invalidToken.status, 403);
+    const invalidTokenBody = await invalidToken.json();
+    assert.equal(JSON.stringify(invalidTokenBody).includes(config.adminSetupToken), false);
+    await db.pool.query("DELETE FROM rate_limit_events");
+
     const setup = await api("/api/admin/setup", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: testEmail, password: testPassword, confirmPassword: testPassword }),
+      body: JSON.stringify({ setupAuthorizationToken: config.adminSetupToken, email: testEmail, password: testPassword, confirmPassword: testPassword }),
     });
     assert.equal(setup.status, 201);
     const setupPayload = await setup.json();
-    recoveryKey = setupPayload.recoveryKey;
+    assert.equal("token" in setupPayload, false, "initial setup must not create a login session");
+    assert.equal("recoveryKey" in setupPayload, false, "setup response must not disclose the recovery key before sign-in");
+    const createdAdmin = await db.getAdminByEmail(testEmail);
+    recoveryKey = await db.getRecoveryKeyForAdmin(createdAdmin.id);
     assert.match(recoveryKey, /^DASPAR-(?:[0-9A-F]{4}-){9}[0-9A-F]{4}$/);
     assert.equal(setupPayload.setupComplete, true);
     const repeatedSetup = await api("/api/admin/setup", {
@@ -117,8 +178,15 @@ test("PostgreSQL-backed DASPAR API protects administrator data and reports conta
       body: JSON.stringify({ email: `second-${crypto.randomUUID()}@example.test`, password: testPassword, confirmPassword: testPassword }),
     });
     assert.equal(repeatedSetup.status, 409, "first-owner setup must be permanently locked after one successful completion");
+    assert.equal((await repeatedSetup.json()).setupComplete, true);
     assert.equal((await api("/api/admin/setup/status").then((response) => response.json())).setupComplete, true);
   }
+
+  const lockedSetup = await api("/api/admin/setup", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: testEmail, password: testPassword, confirmPassword: testPassword }),
+  });
+  assert.equal(lockedSetup.status, 409, "completed setup must reject requests even when no authorization token is supplied");
 
   const health = await api("/api/health");
   assert.equal(health.status, 200);
@@ -240,17 +308,62 @@ test("PostgreSQL-backed DASPAR API protects administrator data and reports conta
   });
   assert.equal((await updateResponse.json()).availability, "out_of_stock");
 
-  const inquiryResponse = await api("/api/contact-inquiries", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: "Synthetic Visitor", email: "visitor@example.test", subject: "Disposable test", message: "Not a real customer inquiry." }),
-  });
-  assert.equal(inquiryResponse.status, 201);
-  const inquiryPayload = await inquiryResponse.json();
-  assert.equal(inquiryPayload.emailNotificationAccepted, false);
-  assert.match(inquiryPayload.message, /no email was sent/i);
-  const privateInquiries = await api("/api/admin/inquiries", { headers: requestHeaders(origin, cookie) });
-  assert.ok((await privateInquiries.json()).some((item) => item.id === inquiryPayload.inquiryId));
+  const invalidInquiryBody = { name: "Synthetic Visitor", email: "invalid", subject: "Disposable test", message: "Synthetic invalid submission." };
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const invalidInquiry = await api("/api/contact-inquiries", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(invalidInquiryBody),
+    });
+    assert.equal(invalidInquiry.status, 400, "invalid inquiries must be rejected before consuming the contact limit");
+  }
+
+  const { Resend } = await import("resend");
+  const emailsPrototype = Object.getPrototypeOf(new Resend("re_test_placeholder").emails);
+  const originalEmailSend = emailsPrototype.send;
+  const capturedEmailPayloads = [];
+  emailsPrototype.send = async function sendSyntheticEmail(payload) {
+    capturedEmailPayloads.push(payload);
+    return { data: { id: `synthetic-provider-acceptance-${capturedEmailPayloads.length}` }, error: null };
+  };
+  try {
+    const sendInquiry = async (subject) => api("/api/contact-inquiries", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Synthetic Visitor", email: "visitor@example.test", subject, message: "Synthetic test inquiry only; do not respond." }),
+    });
+    const emailConfigured = Boolean(config.resendApiKey && config.emailFrom && config.contactRecipientEmail);
+    const inquiryResponse = await sendInquiry("Disposable test");
+    assert.equal(inquiryResponse.status, emailConfigured ? 201 : 503);
+    const inquiryPayload = await inquiryResponse.json();
+    if (emailConfigured) {
+      assert.equal(inquiryPayload.success, true);
+      assert.match(inquiryPayload.message, /accepted.*for sending/i);
+      assert.equal(capturedEmailPayloads[0].to[0], "dasparent@outlook.com");
+      assert.equal(capturedEmailPayloads[0].replyTo, "visitor@example.test");
+      assert.match(capturedEmailPayloads[0].text, /Synthetic test inquiry only/);
+    } else {
+      assert.match(inquiryPayload.error, /couldn't send your inquiry/i);
+      assert.equal(capturedEmailPayloads.length, 0);
+    }
+
+    const maxContactHits = Math.max(config.contactMaxAttempts, 20);
+    for (let attempt = 2; attempt <= maxContactHits; attempt += 1) {
+      const response = await sendInquiry(`Synthetic rate test ${attempt}`);
+      assert.equal(response.status, emailConfigured ? 201 : 503);
+    }
+    const limited = await sendInquiry("Synthetic rate limit exceeded");
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers.get("retry-after")) > 0);
+    const limitedPayload = await limited.json();
+    assert.match(limitedPayload.message, /Too many contact submissions/i);
+    assert.ok(limitedPayload.retryAfter <= config.contactWindowSeconds);
+
+    const privateInquiries = await api("/api/admin/inquiries", { headers: requestHeaders(origin, cookie) });
+    assert.ok((await privateInquiries.json()).some((item) => item.email === "visitor@example.test" && item.subject === "Disposable test"));
+  } finally {
+    emailsPrototype.send = originalEmailSend;
+  }
 
   const recovery = await api("/api/admin/password-reset/request", {
     method: "POST",
@@ -294,6 +407,307 @@ test("PostgreSQL-backed DASPAR API protects administrator data and reports conta
     assert.equal(uploadAttempts, 0, "invalid content must be rejected before the provider receives an upload");
   }
 
+  const unauthorizedImageRemoval = await api(`/api/admin/products/${encodeURIComponent(created.id)}/images`, {
+    method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ assetUrl: "https://images.example.test/not-authorized.webp" }),
+  });
+  assert.equal(unauthorizedImageRemoval.status, 401, "image removal requires an authenticated administrator");
+
+  const imageWorkflowProduct = await db.createProduct({ name: "Disposable Image Workflow Product", categoryId: categories[0].id, description: "Synthetic fixture only", specifications: [], images: [], availability: "pending" });
+  const reservationProduct = await db.createProduct({ name: "Disposable Reservation Workflow Product", categoryId: categories[0].id, description: "Synthetic fixture only", specifications: [], images: [], availability: "pending" });
+  const reservationPublicId = `daspar-test/${crypto.randomUUID()}`;
+  const reservationToken = crypto.randomUUID();
+  const reservation = { providerPublicId: reservationPublicId, reservationToken };
+  assert.equal(await db.reserveCloudinaryImageUploads(reservationProduct.id, [reservation]), true);
+  let reservedCleanupCalled = false;
+  const activeReservationResult = await db.withCloudinaryPublicIdLock(reservationPublicId, async () => { reservedCleanupCalled = true; });
+  assert.equal(activeReservationResult.reserved, true);
+  assert.equal(reservedCleanupCalled, false, "an active reservation is not eligible for deletion");
+  assert.equal((await db.getCloudinaryCleanupCandidates()).some((item) => item.providerPublicId === reservationPublicId), false);
+  await assert.rejects(db.addProductImages(reservationProduct.id, [{ assetUrl: "https://images.example.test/stale.webp", providerPublicId: reservationPublicId }], { reservationToken: crypto.randomUUID() }), /reservation expired or is no longer owned/);
+
+  const reservationLockConnection = await db.pool.connect();
+  try {
+    await reservationLockConnection.query("SELECT pg_advisory_lock(hashtext($1))", [`daspar:cloudinary:${reservationPublicId}`]);
+    let attachedWhileLocked = false;
+    const waitingAttachment = db.addProductImages(reservationProduct.id, [{ assetUrl: "https://images.example.test/reserved.webp", providerPublicId: reservationPublicId }], { reservationToken })
+      .then((result) => { attachedWhileLocked = true; return result; });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(attachedWhileLocked, false, "attachment waits for the PostgreSQL public-ID advisory lock");
+    await reservationLockConnection.query("SELECT pg_advisory_unlock(hashtext($1))", [`daspar:cloudinary:${reservationPublicId}`]);
+    const attachedReservationProduct = await waitingAttachment;
+    assert.ok(attachedReservationProduct.images.includes("https://images.example.test/reserved.webp"));
+  } finally {
+    reservationLockConnection.release();
+  }
+  const referencedLockResult = await db.withCloudinaryPublicIdLock(reservationPublicId, async () => { throw new Error("referenced images must not be deleted"); });
+  assert.equal(referencedLockResult.referenced, true);
+
+  const referencedExpiredId = reservationPublicId;
+  const referencedExpiredToken = crypto.randomUUID();
+  await db.pool.query(`INSERT INTO cloudinary_image_upload_reservations(provider_public_id,reservation_token,product_id,expires_at)
+    VALUES($1,$2,$3,NOW()-INTERVAL '1 second')`, [referencedExpiredId, referencedExpiredToken, reservationProduct.id]);
+  await db.queueCloudinaryImageDeletions([referencedExpiredId]);
+  let referencedExpiredCleanupCalled = false;
+  const referencedExpiredResult = await db.withCloudinaryPublicIdLock(referencedExpiredId, async () => { referencedExpiredCleanupCalled = true; });
+  assert.equal(referencedExpiredResult.referenced, true);
+  assert.equal(referencedExpiredCleanupCalled, false, "referenced images must never reach provider deletion");
+  assert.equal((await db.pool.query("SELECT 1 FROM cloudinary_image_upload_reservations WHERE provider_public_id=$1", [referencedExpiredId])).rowCount, 0,
+    "an expired reservation is removed when a product reference protects the image");
+  assert.equal((await db.pool.query("SELECT 1 FROM pending_cloudinary_image_deletions WHERE provider_public_id=$1", [referencedExpiredId])).rowCount, 0,
+    "a referenced image is removed from the deletion queue");
+
+  const referencedActiveToken = crypto.randomUUID();
+  await db.pool.query(`INSERT INTO cloudinary_image_upload_reservations(provider_public_id,reservation_token,product_id,expires_at)
+    VALUES($1,$2,$3,NOW()+INTERVAL '15 minutes')`, [reservationPublicId, referencedActiveToken, reservationProduct.id]);
+  await db.queueCloudinaryImageDeletions([reservationPublicId]);
+  const referencedActiveResult = await db.withCloudinaryPublicIdLock(reservationPublicId, async () => { throw new Error("referenced image cleanup must not reach provider"); });
+  assert.equal(referencedActiveResult.referenced, true);
+  assert.equal((await db.pool.query("SELECT 1 FROM cloudinary_image_upload_reservations WHERE provider_public_id=$1 AND reservation_token=$2 AND expires_at>NOW()", [reservationPublicId, referencedActiveToken])).rowCount, 1,
+    "a valid active reservation remains untouched when a product reference protects the image");
+  await db.pool.query("DELETE FROM cloudinary_image_upload_reservations WHERE provider_public_id=$1 AND reservation_token=$2", [reservationPublicId, referencedActiveToken]);
+
+  const expiredPublicId = `daspar-test/${crypto.randomUUID()}`;
+  const expiredToken = crypto.randomUUID();
+  await db.reserveCloudinaryImageUploads(reservationProduct.id, [{ providerPublicId: expiredPublicId, reservationToken: expiredToken }]);
+  await db.pool.query("UPDATE cloudinary_image_upload_reservations SET expires_at=NOW()-INTERVAL '1 second' WHERE provider_public_id=$1", [expiredPublicId]);
+  let expiredCleanupClaimed = false;
+  await db.withCloudinaryPublicIdLock(expiredPublicId, async () => { expiredCleanupClaimed = true; });
+  assert.equal(expiredCleanupClaimed, true, "an expired reservation can be recovered under the public-ID lock");
+  assert.ok((await db.getPendingCloudinaryImageDeletions()).some((item) => item.providerPublicId === expiredPublicId));
+  await assert.rejects(db.addProductImages(reservationProduct.id, [{ assetUrl: "https://images.example.test/expired.webp", providerPublicId: expiredPublicId }], { reservationToken: expiredToken }), /reservation expired or is no longer owned/);
+  await db.completeCloudinaryImageDeletion(expiredPublicId);
+  await db.removeProductImage(reservationProduct.id, "https://images.example.test/reserved.webp");
+  await db.completeCloudinaryImageDeletion(reservationPublicId);
+  await db.deleteProduct(reservationProduct.id);
+
+  const abandonedProduct = await db.createProduct({ name: "Disposable Abandoned Upload Reservation", categoryId: categories[0].id, description: "Synthetic fixture only", specifications: [], images: [], availability: "pending" });
+  const abandonedId = `daspar-test/${crypto.randomUUID()}`;
+  const abandonedToken = crypto.randomUUID();
+  await db.reserveCloudinaryImageUploads(abandonedProduct.id, [{ providerPublicId: abandonedId, reservationToken: abandonedToken }]);
+  await db.deleteProductAndQueueImageCleanup(abandonedProduct.id);
+  assert.equal((await db.pool.query("SELECT 1 FROM cloudinary_image_upload_reservations WHERE provider_public_id=$1", [abandonedId])).rowCount, 1, "product deletion preserves an in-flight reservation for crash recovery");
+  await db.pool.query("UPDATE cloudinary_image_upload_reservations SET expires_at=NOW()-INTERVAL '1 second' WHERE provider_public_id=$1", [abandonedId]);
+  await db.withCloudinaryPublicIdLock(abandonedId, async () => {});
+  assert.ok((await db.getPendingCloudinaryImageDeletions()).some((item) => item.providerPublicId === abandonedId));
+  await db.completeCloudinaryImageDeletion(abandonedId);
+
+  let releaseWorker;
+  let workerStarted;
+  const workerSignal = new Promise((resolve) => { workerStarted = resolve; });
+  const workerGate = new Promise((resolve) => { releaseWorker = resolve; });
+  const firstWorker = db.withCloudinaryCleanupLock(async () => { workerStarted(); await workerGate; return { completed: true }; });
+  await workerSignal;
+  const secondWorker = await db.withCloudinaryCleanupLock(async () => { throw new Error("a second cleanup worker must not enter"); });
+  assert.equal(secondWorker.skipped, true, "PostgreSQL coordinates simultaneous cleanup workers");
+  releaseWorker();
+  assert.deepEqual(await firstWorker, { completed: true });
+
+  const raceProduct = await db.createProduct({ name: "Disposable Replacement Delete Race", categoryId: categories[0].id, description: "Synthetic fixture only", specifications: [], images: [], availability: "pending" });
+  const raceOldId = `daspar-test/${crypto.randomUUID()}`;
+  const raceNewId = `daspar-test/${crypto.randomUUID()}`;
+  await db.addProductImages(raceProduct.id, [{ assetUrl: "https://images.example.test/race-old.webp", providerPublicId: raceOldId }]);
+  const raceResults = await Promise.allSettled([
+    db.replaceProductImages(raceProduct.id, [{ assetUrl: "https://images.example.test/race-new.webp", providerPublicId: raceNewId }]),
+    db.deleteProductAndQueueImageCleanup(raceProduct.id),
+  ]);
+  assert.ok(raceResults.every((result) => result.status === "fulfilled"), "replacement and deletion serialize without transaction errors");
+  assert.equal(await db.getProductById(raceProduct.id), null, "the concurrent product deletion completes");
+  assert.equal(await db.hasCloudinaryImageReference(raceOldId), false);
+  assert.equal(await db.hasCloudinaryImageReference(raceNewId), false);
+  await db.completeCloudinaryImageDeletion(raceOldId);
+  await db.completeCloudinaryImageDeletion(raceNewId);
+
+  const imageWorkflowOldId = `daspar-test/${crypto.randomUUID()}`;
+  const imageWorkflowOldUrl = `https://images.example.test/${crypto.randomUUID()}.webp`;
+  await db.addProductImages(imageWorkflowProduct.id, [{ assetUrl: imageWorkflowOldUrl, providerPublicId: imageWorkflowOldId }]);
+  const replacementIds = [crypto.randomUUID(), crypto.randomUUID()].map((id) => `daspar-test/${id}`);
+  const replacementUrls = replacementIds.map((id) => `https://images.example.test/${id}.webp`);
+  const replacementRace = await Promise.allSettled([
+    db.updateProduct(imageWorkflowProduct.id, { description: "Updated during image replacement" }),
+    db.replaceProductImages(imageWorkflowProduct.id, replacementUrls.map((assetUrl, index) => ({ assetUrl, providerPublicId: replacementIds[index] }))),
+  ]);
+  assert.ok(replacementRace.every((result) => result.status === "fulfilled"), "product details and image replacement serialize without transaction errors");
+  let updatedImageWorkflowProduct = await db.getProductById(imageWorkflowProduct.id);
+  assert.equal(updatedImageWorkflowProduct.description, "Updated during image replacement");
+  assert.deepEqual(updatedImageWorkflowProduct.images, replacementUrls, "a concurrent product-details update must preserve the replacement image list and ordering");
+  let orderedImageAssets = await db.getProductImageAssets(imageWorkflowProduct.id);
+  assert.deepEqual(orderedImageAssets.map((asset) => asset.providerPublicId), replacementIds, "image metadata follows the current product image order");
+  assert.deepEqual(orderedImageAssets.map((asset) => asset.primary), [true, false], "the first replacement remains the primary image");
+  await db.completeCloudinaryImageDeletion(imageWorkflowOldId);
+
+  const removalRace = await Promise.allSettled([
+    db.updateProduct(imageWorkflowProduct.id, { description: "Updated during image removal" }),
+    db.removeProductImage(imageWorkflowProduct.id, replacementUrls[0]),
+  ]);
+  assert.ok(removalRace.every((result) => result.status === "fulfilled"), "product details and image removal serialize without transaction errors");
+  updatedImageWorkflowProduct = await db.getProductById(imageWorkflowProduct.id);
+  assert.equal(updatedImageWorkflowProduct.description, "Updated during image removal");
+  assert.deepEqual(updatedImageWorkflowProduct.images, [replacementUrls[1]], "a concurrent product-details update must preserve the remaining image");
+  orderedImageAssets = await db.getProductImageAssets(imageWorkflowProduct.id);
+  assert.deepEqual(orderedImageAssets.map((asset) => asset.providerPublicId), [replacementIds[1]]);
+  assert.equal(orderedImageAssets[0].primary, true, "the remaining image becomes primary after removal");
+  await db.completeCloudinaryImageDeletion(replacementIds[0]);
+  const sharedPublicId = `daspar-test/${crypto.randomUUID()}`;
+  const sharedImageUrlA = `https://images.example.test/${crypto.randomUUID()}.webp`;
+  const sharedImageUrlB = `https://images.example.test/${crypto.randomUUID()}.webp`;
+  const sharedProduct = await db.createProduct({ name: "Disposable Shared Image Product", categoryId: categories[0].id, description: "Synthetic fixture only", specifications: [], images: [], availability: "pending" });
+  await db.addProductImages(imageWorkflowProduct.id, [{ assetUrl: sharedImageUrlA, providerPublicId: sharedPublicId }]);
+  await db.pool.query("INSERT INTO product_image_assets(id,product_id,asset_url,provider,provider_public_id) VALUES($1,$2,$3,'cloudinary',$4)", [crypto.randomUUID(), sharedProduct.id, sharedImageUrlB, sharedPublicId]);
+  await db.pool.query("UPDATE products SET images=$2::jsonb WHERE id=$1", [sharedProduct.id, JSON.stringify([sharedImageUrlB])]);
+  assert.equal(await db.hasCloudinaryImageReference(sharedPublicId), true);
+  await db.removeProductImage(imageWorkflowProduct.id, sharedImageUrlA);
+  assert.equal((await db.getPendingCloudinaryImageDeletions()).some((item) => item.providerPublicId === sharedPublicId), false, "shared IDs must not be queued while another product uses them");
+  await db.deleteProductAndQueueImageCleanup(sharedProduct.id);
+  assert.ok((await db.getPendingCloudinaryImageDeletions()).some((item) => item.providerPublicId === sharedPublicId), "the last product reference may be queued for cleanup");
+  const imageAssets = await db.getProductImageAssets(imageWorkflowProduct.id);
+  assert.equal(imageAssets[0].assetUrl, replacementUrls[1]);
+  assert.equal(imageAssets[0].primary, true, "the first current image is reported as the primary image");
+  await db.removeProductImage(imageWorkflowProduct.id, replacementUrls[1]);
+  assert.deepEqual((await db.getProductById(imageWorkflowProduct.id)).images, []);
+  await db.deleteProduct(imageWorkflowProduct.id);
+  await db.completeCloudinaryImageDeletion(sharedPublicId);
+  await db.completeCloudinaryImageDeletion(replacementIds[1]);
+
+  if (config.cloudinaryUrl) {
+    const { v2: cloudinary } = await import("cloudinary");
+    const uploadedIds = [];
+    const destroyedIds = [];
+    let failUploadAt = 0;
+    let failDestroy = false;
+    let uploadCalls = 0;
+    let unexpectedPublicId = "";
+    cloudinary.uploader.upload = async (_path, options) => {
+      uploadCalls += 1;
+      if (failUploadAt && uploadCalls === failUploadAt) throw new Error("Synthetic provider upload failure.");
+      const publicId = unexpectedPublicId || options.public_id;
+      uploadedIds.push(publicId);
+      return { public_id: publicId, secure_url: `https://res.cloudinary.test/${publicId}`, format: "png" };
+    };
+    cloudinary.uploader.destroy = async (publicId) => {
+      destroyedIds.push(publicId);
+      if (failDestroy) throw new Error("Synthetic provider deletion failure.");
+      return { result: "ok" };
+    };
+    const pngBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    const uploadOne = (route = `/api/admin/products/${encodeURIComponent(created.id)}/images`, query = "", filename = "speaker.png", bytes = pngBytes) => {
+      const form = new FormData();
+      form.append("photos", new Blob([bytes], { type: "image/png" }), filename);
+      return api(`${route}${query}`, { method: "POST", cookie, body: form });
+    };
+    const successfulUpload = await uploadOne();
+    assert.equal(successfulUpload.status, 200, "a valid image uploads and is attached");
+    const uploadedProduct = (await successfulUpload.json()).product;
+    const firstUploadedId = uploadedIds.at(-1);
+    assert.ok(uploadedProduct.images.includes(`https://res.cloudinary.test/${firstUploadedId}`));
+    assert.ok((await db.getUploadedImageAssets(created.id)).some((item) => item.providerPublicId === firstUploadedId));
+
+    const protectedAssetProduct = await db.createProduct({ name: "Disposable Unexpected Provider ID Protection", categoryId: categories[0].id, description: "Synthetic fixture only", specifications: [], images: [], availability: "pending" });
+    const protectedProviderId = `daspar-test/${crypto.randomUUID()}`;
+    await db.addProductImages(protectedAssetProduct.id, [{ assetUrl: `https://images.example.test/${protectedProviderId}.webp`, providerPublicId: protectedProviderId }]);
+    unexpectedPublicId = protectedProviderId;
+    const unexpectedUpload = await uploadOne();
+    unexpectedPublicId = "";
+    assert.equal(unexpectedUpload.status, 503, "an unexpected provider-returned ID is rejected");
+    assert.equal(destroyedIds.includes(protectedProviderId), false, "compensation must not delete a public ID referenced by another product");
+    assert.equal(await db.hasCloudinaryImageReference(protectedProviderId), true);
+    await db.deleteProductAndQueueImageCleanup(protectedAssetProduct.id);
+    await db.completeCloudinaryImageDeletion(protectedProviderId);
+
+    failUploadAt = uploadCalls + 1;
+    const failedUpload = await uploadOne();
+    failUploadAt = 0;
+    assert.equal(failedUpload.status, 503, "a provider upload failure is reported without changing attached images");
+    assert.deepEqual((await db.getProductById(created.id)).images, uploadedProduct.images);
+
+    failDestroy = true;
+    await db.pool.query("UPDATE pending_cloudinary_image_deletions SET queued_at=NOW()-INTERVAL '11 minutes' WHERE provider_public_id LIKE 'daspar/products/%'");
+    const replaced = await uploadOne(undefined, "?replace=true");
+    assert.equal(replaced.status, 200, "replacement succeeds even when old provider cleanup is unavailable");
+    assert.equal((await replaced.json()).cleanupPending, true);
+    assert.ok((await db.getPendingCloudinaryImageDeletions()).some((item) => item.providerPublicId === firstUploadedId));
+    const cleanupStatusResponse = await api("/api/admin/image-cleanup", { headers: requestHeaders(origin, cookie) });
+    assert.ok((await cleanupStatusResponse.json()).count > 0, "administrators can see queued cleanup status");
+    failDestroy = false;
+    await db.pool.query("UPDATE pending_cloudinary_image_deletions SET queued_at=NOW()-INTERVAL '11 minutes' WHERE provider_public_id LIKE 'daspar/products/%'");
+    const retryResponse = await api("/api/admin/image-cleanup/retry", { method: "POST", cookie });
+    assert.equal(retryResponse.status, 200, "an administrator can retry pending cleanup");
+    assert.equal((await retryResponse.json()).pendingCount, 0, "successful retry clears the durable queue entry");
+    assert.ok(destroyedIds.includes(firstUploadedId));
+
+    const latestImageUrl = (await db.getProductById(created.id)).images[0];
+    const removeResponse = await api(`/api/admin/products/${encodeURIComponent(created.id)}/images`, {
+      method: "DELETE", cookie, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ assetUrl: latestImageUrl }),
+    });
+    assert.equal(removeResponse.status, 200, "an individual image can be removed");
+    assert.deepEqual((await db.getProductById(created.id)).images, []);
+
+    const partialProduct = await db.createProduct({ name: "Disposable Partial Upload Product", categoryId: categories[0].id, description: "Synthetic fixture only", specifications: [], images: [], availability: "pending" });
+    const partialForm = new FormData();
+    partialForm.append("photos", new Blob([pngBytes], { type: "image/png" }), "first.png");
+    partialForm.append("photos", new Blob([pngBytes], { type: "image/png" }), "second.png");
+    failUploadAt = uploadCalls + 2;
+    const partialFailure = await api(`/api/admin/products/${encodeURIComponent(partialProduct.id)}/images`, { method: "POST", cookie, body: partialForm });
+    failUploadAt = 0;
+    assert.equal(partialFailure.status, 503, "partial provider upload failures are reported");
+    assert.deepEqual((await db.getProductById(partialProduct.id)).images, [], "partial uploads never attach an incomplete gallery");
+    await db.deleteProductAndQueueImageCleanup(partialProduct.id);
+    await api("/api/admin/image-cleanup/retry", { method: "POST", cookie });
+
+    const originalAddImages = db.addProductImages.bind(db);
+    const destroyCountBeforeDbFailure = destroyedIds.length;
+    db.addProductImages = async () => { throw new Error("Synthetic database failure after provider upload."); };
+    try {
+      const databaseFailure = await uploadOne();
+      assert.equal(databaseFailure.status, 503, "database failure after upload is reported");
+    } finally {
+      db.addProductImages = originalAddImages;
+    }
+    assert.ok(destroyedIds.length > destroyCountBeforeDbFailure, "uploaded provider assets are compensated after database failure");
+    assert.equal((await db.getProductById(created.id)).images.length, 0);
+
+    const originalFailReservations = db.failCloudinaryImageUploadReservations.bind(db);
+    const originalQueueDeletions = db.queueCloudinaryImageDeletions.bind(db);
+    db.addProductImages = async () => { throw new Error("Synthetic database failure after upload."); };
+    db.failCloudinaryImageUploadReservations = async () => { throw new Error("Synthetic database outage during compensation."); };
+    db.queueCloudinaryImageDeletions = async () => { throw new Error("Synthetic database outage during cleanup persistence."); };
+    let databaseOutageUpload;
+    let databaseOutageId;
+    try {
+      databaseOutageUpload = await uploadOne();
+      databaseOutageId = uploadedIds.at(-1);
+    } finally {
+      db.addProductImages = originalAddImages;
+      db.failCloudinaryImageUploadReservations = originalFailReservations;
+      db.queueCloudinaryImageDeletions = originalQueueDeletions;
+    }
+    assert.equal(databaseOutageUpload.status, 503);
+    assert.equal(destroyedIds.includes(databaseOutageId), false, "provider deletion is not attempted when cleanup safety cannot be persisted or verified");
+    await db.pool.query("UPDATE cloudinary_image_upload_reservations SET expires_at=NOW()-INTERVAL '1 second' WHERE provider_public_id=$1", [databaseOutageId]);
+    await api("/api/admin/image-cleanup/retry", { method: "POST", cookie });
+    assert.equal((await db.pool.query("SELECT 1 FROM cloudinary_image_upload_reservations WHERE provider_public_id=$1", [databaseOutageId])).rowCount, 0, "the durable reservation is recoverable after database service returns");
+
+    const countForm = new FormData();
+    for (let index = 0; index < 11; index += 1) countForm.append("photos", new Blob([pngBytes], { type: "image/png" }), `count-${index}.png`);
+    const countRejected = await api(`/api/admin/products/${encodeURIComponent(created.id)}/images`, { method: "POST", cookie, body: countForm });
+    assert.equal(countRejected.status, 400, "the existing 10-file limit is enforced");
+    const largeBytes = new Uint8Array(10 * 1024 * 1024 + 1);
+    largeBytes.set(pngBytes);
+    const sizeRejected = await uploadOne(undefined, "", "oversized.png", largeBytes);
+    assert.equal(sizeRejected.status, 400, "the existing 10 MB per-file limit is enforced");
+
+    await db.pool.query("UPDATE pending_cloudinary_image_deletions SET queued_at=NOW()-INTERVAL '11 minutes' WHERE provider_public_id LIKE 'daspar/products/%'");
+    const finishCleanup = await api("/api/admin/image-cleanup/retry", { method: "POST", cookie });
+    assert.equal(finishCleanup.status, 200);
+    assert.equal((await finishCleanup.json()).pendingCount, 0);
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const emptyAttempt = await api(`/api/admin/products/${encodeURIComponent(created.id)}/images`, { method: "POST", cookie });
+      assert.equal(emptyAttempt.status, 400, "validly authenticated upload attempts are counted by the upload limiter");
+    }
+    const limitedUpload = await api(`/api/admin/products/${encodeURIComponent(created.id)}/images`, { method: "POST", cookie });
+    assert.equal(limitedUpload.status, 429, "upload operations have their own rate limit");
+  }
+
   const deleteResponse = await api(`/api/admin/products/${encodeURIComponent(created.id)}`, { method: "DELETE", cookie });
   assert.equal(deleteResponse.status, 200);
   assert.equal((await deleteResponse.json()).imageCleanupPending, false);
@@ -304,8 +718,8 @@ test("PostgreSQL-backed DASPAR API protects administrator data and reports conta
   await db.addProductImages(productWithImage.id, [{ assetUrl: "https://images.example.test/synthetic-only.webp", providerPublicId }]);
   const imageProductDeletion = await api(`/api/admin/products/${encodeURIComponent(productWithImage.id)}`, { method: "DELETE", cookie });
   assert.equal(imageProductDeletion.status, 200);
-  assert.equal((await imageProductDeletion.json()).imageCleanupPending, true, "deleted product image IDs must remain tracked while Cloudinary is unavailable");
-  assert.ok((await db.getPendingCloudinaryImageDeletions()).some((item) => item.providerPublicId === providerPublicId));
+  assert.equal((await imageProductDeletion.json()).imageCleanupPending, true, "a newly queued deletion remains visible until its safe retry window");
+  assert.equal((await db.getPendingCloudinaryImageDeletions()).some((item) => item.providerPublicId === providerPublicId), true);
   await db.completeCloudinaryImageDeletion(providerPublicId);
   const restartedRepository = new Database();
   try {

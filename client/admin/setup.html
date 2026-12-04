@@ -21,24 +21,17 @@
         <div class="admin-login-card">
           <a class="admin-back-link" href="%BASE_URL%admin/login.html">← Back to sign-in</a>
           <p class="eyebrow">OWNER ACCOUNT</p>
-          <h2 id="setup-title">Create the first admin</h2>
-          <p class="admin-muted">Use an email you control and a strong, unique password. There is no public registration after this one-time setup.</p>
+          <h2 id="setup-title">Create the first administrator account</h2>
+          <p class="admin-muted">Enter the setup authorization token privately provided to the business owner. Then use an email address you control and choose a strong, unique password.</p>
           <p class="admin-runtime-note" id="admin-setup-runtime-note" role="status" aria-live="polite">Checking one-time setup availability…</p>
           <form id="admin-setup-form" novalidate>
+            <div class="form-field"><label for="setup-authorization-token">Setup authorization token</label><input id="setup-authorization-token" name="setupAuthorizationToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" required disabled aria-describedby="setup-token-help"><small id="setup-token-help">Use the one-time token privately provided to the business owner. Do not share it.</small></div>
             <div class="form-field"><label for="setup-email">Administrator email</label><input id="setup-email" name="email" type="email" autocomplete="email" maxlength="254" required disabled></div>
             <div class="form-field"><label for="setup-password">Password</label><input id="setup-password" name="password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required disabled aria-describedby="setup-password-help"><small id="setup-password-help">Use 12–128 characters. Prefer a unique passphrase you do not use elsewhere.</small></div>
             <div class="form-field"><label for="setup-confirm-password">Confirm password</label><input id="setup-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" required disabled></div>
-            <button class="button button--primary button--full" type="submit" disabled>Complete setup <span aria-hidden="true">→</span></button>
+            <button class="button button--primary button--full" type="submit" disabled>Create Administrator Account <span aria-hidden="true">→</span></button>
             <p class="form-status" id="admin-setup-message" role="status" aria-live="polite"></p>
           </form>
-          <section class="recovery-key-card" id="setup-recovery-key-card" hidden aria-labelledby="setup-recovery-key-title">
-            <h3 id="setup-recovery-key-title">Save your emergency recovery key</h3>
-            <p>This key can reset your password. Keep it private and store it somewhere separate from this device. It is also available after sign-in in Account Settings.</p>
-            <code id="setup-recovery-key" class="recovery-key-value"></code>
-            <button class="button button--outline" type="button" data-copy-setup-key>Copy recovery key</button>
-            <a class="button button--primary button--full" href="%BASE_URL%admin/dashboard.html">Continue to dashboard</a>
-            <p class="form-status" id="setup-key-copy-status" role="status" aria-live="polite"></p>
-          </section>
         </div>
       </section>
     </main>

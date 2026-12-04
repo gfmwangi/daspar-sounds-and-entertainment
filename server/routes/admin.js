@@ -8,8 +8,10 @@ import { db } from "../db/database.js";
 import { config } from "../config.js";
 import { verifyPassword } from "../services/authService.js";
 import { requireAdmin, requireTrustedOrigin, COOKIE_NAME, sessionCookieOptions, clearSessionCookie } from "../security/session.js";
-import { loginLimiter, recoveryLimiter, setupLimiter } from "../middleware/rateLimiter.js";
+import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter } from "../middleware/rateLimiter.js";
 import { uploadProductImages } from "../middleware/upload.js";
+import { isSetupAuthorizationValid } from "../security/setupAuthorization.js";
+import { retryPendingCloudinaryDeletions } from "../services/cloudinaryCleanup.js";
 
 const router = express.Router();
 const allowedImageTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
@@ -27,25 +29,38 @@ router.get("/setup/status", async (_req, res) => {
 });
 
 router.post("/setup", requireTrustedOrigin, setupLimiter, async (req, res) => {
-  const { email, password, confirmPassword } = req.body || {};
+  let setupStatus;
+  try {
+    setupStatus = await db.getSetupStatus();
+  } catch {
+    return res.status(503).json({ error: "Administrator setup is temporarily unavailable." });
+  }
+  if (setupStatus.setupComplete) {
+    return res.status(409).json({ setupComplete: true, error: "Administrator setup is already complete. Sign in instead." });
+  }
+
+  const { setupAuthorizationToken, email, password, confirmPassword } = req.body || {};
+  if (!isSetupAuthorizationValid({
+    submittedToken: setupAuthorizationToken,
+    configuredToken: config.adminSetupToken,
+    expiresAt: config.adminSetupTokenExpiresAt,
+  })) {
+    return res.status(403).json({ error: "The setup authorization is invalid or expired." });
+  }
   if (!validEmail(email) || typeof password !== "string" || password.length < 12 || password.length > 128 || password !== confirmPassword) {
     return res.status(400).json({ error: "Enter a valid email and matching passwords between 12 and 128 characters." });
   }
   try {
-    if ((await db.getSetupStatus()).setupComplete) return res.status(409).json({ error: "Administrator setup is already complete. Sign in instead." });
     const admin = await db.createInitialAdmin({ email, password });
-    const session = await db.createSession(admin.id);
-    res.cookie(COOKIE_NAME, session.token, sessionCookieOptions());
     await writeAuditSafely({ adminId: admin.id, adminEmail: admin.email, action: "ADMIN_INITIAL_SETUP", details: "First administrator account created" });
     return res.status(201).json({
       setupComplete: true,
       user: { email: admin.email, role: admin.role },
-      recoveryKey: admin.recoveryKey,
-      message: "Administrator setup is complete. Save this emergency recovery key somewhere private; you can view it again in Account Settings.",
+      message: "Administrator account created. You can view and save the emergency recovery key in Account Settings after signing in.",
     });
   } catch (error) {
     if (error.message?.includes("permanently locked") || error.message?.includes("already exists")) {
-      return res.status(409).json({ error: "Administrator setup is already complete. Sign in instead." });
+      return res.status(409).json({ setupComplete: true, error: "Administrator setup is already complete. Sign in instead." });
     }
     return res.status(503).json({ error: "Administrator setup could not be completed. No account was created; please try again." });
   }
@@ -91,6 +106,7 @@ function getCloudinary() {
     api_key: decodeURIComponent(url.username),
     api_secret: decodeURIComponent(url.password),
     secure: true,
+    timeout: 120_000,
   });
   return cloudinary;
 }
@@ -103,46 +119,31 @@ async function writeAuditSafely(event) {
   }
 }
 
-async function retryPendingCloudinaryDeletions(client, { prioritize = [], limit = 500 } = {}) {
-  const pending = await db.getPendingCloudinaryImageDeletions(limit);
-  const publicIds = [...new Set([...prioritize, ...pending.map((item) => item.providerPublicId)])];
-  const results = await Promise.allSettled(publicIds.map(async (publicId) => {
-    try {
-      const result = await client.uploader.destroy(publicId, { resource_type: "image", invalidate: true });
-      if (!["ok", "not found"].includes(result?.result)) throw new Error("Provider did not confirm image deletion.");
-      await db.completeCloudinaryImageDeletion(publicId);
-      return true;
-    } catch {
-      await db.recordCloudinaryImageDeletionFailure(publicId).catch(() => {});
-      return false;
-    }
-  }));
-  const failedCount = results.filter((result) => result.status === "rejected" || result.value === false).length;
-  return { attempted: publicIds.length, failedCount, pendingCount: await db.countPendingCloudinaryImageDeletions() };
+export async function runCloudinaryCleanup({ bypassBackoff = false } = {}) {
+  const client = getCloudinary();
+  if (!client) return { unavailable: true };
+  return db.withCloudinaryCleanupLock(async () => retryPendingCloudinaryDeletions(db, client, { limit: 100, bypassBackoff }));
 }
 
-async function removeCloudinaryUploads(client, uploads) {
-  const publicIds = uploads.map((item) => item.public_id).filter((id) => typeof id === "string" && id.length > 0);
+async function removeCloudinaryUploads(client, uploads, reservations) {
+  const publicIds = [...new Set(uploads.map((item) => item.public_id).filter((id) => typeof id === "string" && id.length > 0))];
   let queuePersisted = true;
   try {
-    await db.queueCloudinaryImageDeletions(publicIds);
-  } catch {
+    await db.failCloudinaryImageUploadReservations(reservations, { uncertainUpload: true });
+    if (publicIds.length) await db.queueCloudinaryImageDeletions(publicIds, { uncertainUpload: true });
+  } catch (error) {
     queuePersisted = false;
+    console.error(`[image-cleanup] uncertain upload recovery could not be persisted; provider deletion was skipped (${error?.name || "Error"})`);
   }
-  if (queuePersisted) {
-    try {
-      return await retryPendingCloudinaryDeletions(client, { prioritize: publicIds });
-    } catch {
-      const directResults = await Promise.allSettled(publicIds.map((publicId) => client.uploader.destroy(publicId, { resource_type: "image", invalidate: true })));
-      const failedCount = directResults.filter((result) => result.status === "rejected" || !["ok", "not found"].includes(result.value?.result)).length;
-      return { attempted: publicIds.length, failedCount, pendingCount: await db.countPendingCloudinaryImageDeletions().catch(() => publicIds.length) };
-    }
+  if (!queuePersisted) return { attempted: 0, completedCount: 0, failedCount: publicIds.length || reservations.length, pendingCount: await db.countPendingCloudinaryImageDeletions().catch(() => null), queuePersistenceFailed: true };
+  if (!publicIds.length && !reservations.length) return { attempted: 0, completedCount: 0, failedCount: 0, pendingCount: await db.countPendingCloudinaryImageDeletions() };
+  try {
+    const result = await db.withCloudinaryCleanupLock(() => retryPendingCloudinaryDeletions(db, client, { prioritize: [...new Set([...publicIds, ...reservations.map((item) => item.providerPublicId)])] }));
+    if (result.skipped) return { ...result, attempted: 0, completedCount: 0, failedCount: publicIds.length || reservations.length, pendingCount: await db.countPendingCloudinaryImageDeletions() };
+    return result;
+  } catch {
+    return { attempted: 0, completedCount: 0, failedCount: publicIds.length || reservations.length, pendingCount: await db.countPendingCloudinaryImageDeletions().catch(() => null) };
   }
-
-  const results = await Promise.allSettled(publicIds.map((publicId) => client.uploader.destroy(publicId, { resource_type: "image", invalidate: true })));
-  const failedCount = results.filter((result) => result.status === "rejected" || !["ok", "not found"].includes(result.value?.result)).length;
-  if (failedCount) console.error(`[image-cleanup] provider did not confirm deletion for ${failedCount} temporary image(s); queue persistence was unavailable`);
-  return { attempted: publicIds.length, failedCount, pendingCount: await db.countPendingCloudinaryImageDeletions().catch(() => 0), queuePersistenceFailed: true };
 }
 
 router.post("/session", requireTrustedOrigin, loginLimiter, async (req, res) => {
@@ -362,6 +363,41 @@ router.get("/products", requireAdmin, async (req, res) => {
   }
 });
 
+router.get("/products/:id/images", requireAdmin, async (req, res) => {
+  try {
+    const images = await db.getProductImageAssets(req.params.id);
+    if (!images) return res.status(404).json({ error: "Product not found." });
+    return res.json(images);
+  } catch {
+    return res.status(503).json({ error: "Product images are temporarily unavailable." });
+  }
+});
+
+router.get("/image-cleanup", requireAdmin, async (_req, res) => {
+  try {
+    return res.json({ ...(await db.getCloudinaryCleanupStatus()), configured: Boolean(getCloudinary()) });
+  } catch {
+    return res.status(503).json({ error: "Image cleanup status is temporarily unavailable." });
+  }
+});
+
+router.post("/image-cleanup/retry", requireTrustedOrigin, requireAdmin, imageCleanupLimiter, async (_req, res) => {
+  try {
+    const result = await runCloudinaryCleanup({ bypassBackoff: true });
+    if (result.unavailable) return res.status(503).json({ error: "Image storage is not configured; queued files remain safely recorded." });
+    if (result.skipped) return res.json({ success: true, skipped: true, message: "Another cleanup worker is running. Pending records remain safely queued." });
+    return res.json({ success: true, ...result, message: result.attempted
+      ? (result.failedCount
+        ? "Cleanup ran; some images remain queued for a later retry."
+        : (result.deferredCount ? "Cleanup ran; uncertain uploads reported not found remain queued for scheduled retry." : "Cleanup attempts completed."))
+      : (result.eligibleCount || result.pendingCount || result.activeReservations
+        ? `No provider deletion completed. ${result.skippedReferenced} item(s) were still referenced, ${result.skippedReserved} remain reserved, ${result.eligibleCount} were eligible, ${result.pendingCount} deletion(s) remain queued, and ${result.activeReservations} upload reservation(s) remain active.`
+        : "No images are waiting for cleanup.") });
+  } catch {
+    return res.status(503).json({ error: "Image cleanup could not run. Pending records remain queued." });
+  }
+});
+
 router.post("/products", requireTrustedOrigin, requireAdmin, async (req, res) => {
   const input = { ...req.body };
   delete input.images;
@@ -402,7 +438,7 @@ router.delete("/products/:id", requireTrustedOrigin, requireAdmin, async (req, r
     let imageCleanupPending = deleted.queuedImageCount > 0;
     try {
       const cloudinaryClient = getCloudinary();
-      if (cloudinaryClient) await retryPendingCloudinaryDeletions(cloudinaryClient);
+      if (cloudinaryClient) await runCloudinaryCleanup();
       imageCleanupPending = (await db.countPendingCloudinaryImageDeletions()) > 0;
     } catch {
       imageCleanupPending = true;
@@ -413,17 +449,20 @@ router.delete("/products/:id", requireTrustedOrigin, requireAdmin, async (req, r
   }
 });
 
-router.post("/products/:id/images", requireTrustedOrigin, requireAdmin, async (req, res, next) => {
+router.post("/products/:id/images", requireTrustedOrigin, requireAdmin, imageUploadLimiter, async (req, res, next) => {
   const cloudinaryClient = getCloudinary();
   if (!cloudinaryClient) return res.status(503).json({ error: "Product image uploads are not enabled. No images were stored." });
   try {
     if (!await db.getProductById(req.params.id)) return res.status(404).json({ error: "Product not found." });
-    if (await db.countPendingCloudinaryImageDeletions()) await retryPendingCloudinaryDeletions(cloudinaryClient);
+    if (await db.countPendingCloudinaryImageDeletions()) await runCloudinaryCleanup();
   } catch {
     return res.status(503).json({ error: "Product data or image cleanup status is temporarily unavailable." });
   }
-  uploadProductImages.array("photos", config.uploadMaxFiles)(req, res, (error) => {
-    if (error) return res.status(400).json({ error: "Image upload rejected. Choose up to 10 supported images, each no larger than 10 MB." });
+  uploadProductImages.array("photos", config.uploadMaxFiles)(req, res, async (error) => {
+    if (error) {
+      await Promise.allSettled((req.files || []).map((file) => fs.unlink(file.path)));
+      return res.status(400).json({ error: "Image upload rejected. Choose up to 10 supported images, each no larger than 10 MB." });
+    }
     next();
   });
 }, async (req, res) => {
@@ -432,6 +471,8 @@ router.post("/products/:id/images", requireTrustedOrigin, requireAdmin, async (r
   const files = req.files || [];
   if (files.length === 0) return res.status(400).json({ error: "Select at least one image." });
   const uploaded = [];
+  let reservations = [];
+  let renewalTimer;
   try {
     for (const file of files) {
       const detected = await fileTypeFromFile(file.path);
@@ -440,16 +481,20 @@ router.post("/products/:id/images", requireTrustedOrigin, requireAdmin, async (r
       }
     }
 
-    const uploadPlans = files.map((file) => ({ file, publicId: `daspar/products/${crypto.randomUUID()}` }));
-    let reservedCount;
+    const reservationToken = crypto.randomUUID();
+    const uploadPlans = files.map((file) => ({ file, publicId: `daspar/products/${crypto.randomUUID()}`, reservationToken }));
+    reservations = uploadPlans.map((plan) => ({ providerPublicId: plan.publicId, reservationToken }));
     try {
-      reservedCount = await db.queueCloudinaryImageDeletions(uploadPlans.map((plan) => plan.publicId));
+      if (!await db.reserveCloudinaryImageUploads(req.params.id, reservations)) return res.status(503).json({ error: "Image upload could not reserve safe cleanup tracking; no images were uploaded." });
     } catch {
       return res.status(503).json({ error: "Image upload was not attempted because cleanup tracking is unavailable." });
     }
-    if (reservedCount !== uploadPlans.length) {
-      return res.status(503).json({ error: "Image upload was not attempted because a unique cleanup identifier could not be reserved." });
-    }
+    renewalTimer = setInterval(() => {
+      db.renewCloudinaryImageUploadReservations(reservations.map((item) => item.providerPublicId), reservationToken)
+        .then((renewed) => { if (renewed !== reservations.length) console.error("[image-cleanup] an image upload reservation could not be renewed"); })
+        .catch(() => console.error("[image-cleanup] an image upload reservation could not be renewed"));
+    }, 60_000);
+    renewalTimer.unref();
 
     for (const plan of uploadPlans) {
       const result = await client.uploader.upload(plan.file.path, {
@@ -457,29 +502,49 @@ router.post("/products/:id/images", requireTrustedOrigin, requireAdmin, async (r
       });
       if (result.public_id !== plan.publicId) {
         if (typeof result.public_id === "string" && result.public_id.length > 0) {
-          await db.queueCloudinaryImageDeletions([result.public_id]).catch(() => {});
           uploaded.push({ public_id: result.public_id, secure_url: result.secure_url, format: result.format });
         }
         throw new Error("The image provider returned an unexpected asset identifier.");
       }
       uploaded.push({ public_id: result.public_id, secure_url: result.secure_url, format: result.format });
     }
-    const product = await db.addProductImages(req.params.id, uploaded.map((item) => ({ assetUrl: item.secure_url, providerPublicId: item.public_id })));
+    const assets = uploaded.map((item) => ({ assetUrl: item.secure_url, providerPublicId: item.public_id }));
+    const product = req.query.replace === "true"
+      ? await db.replaceProductImages(req.params.id, assets, { reservationToken })
+      : await db.addProductImages(req.params.id, assets, { reservationToken });
     if (!product) {
-      const cleanup = await removeCloudinaryUploads(client, uploaded);
-      return res.status(404).json({ error: cleanup.failedCount
+      const cleanup = await removeCloudinaryUploads(client, uploaded, reservations);
+      return res.status(404).json({ error: (cleanup.failedCount || cleanup.deferredCount || cleanup.queuePersistenceFailed)
         ? "Product not found. No images were attached; some temporary provider files may need cleanup."
         : "Product not found. Uploaded images were removed." });
     }
+    const cleanup = await runCloudinaryCleanup().catch(() => ({ pendingCount: 1, failedCount: 1 }));
     await writeAuditSafely({ adminId: req.adminId, adminEmail: req.adminEmail, action: "UPLOAD_IMAGES", productId: product.id, details: `Uploaded ${uploaded.length} validated product image(s)` });
-    return res.json({ success: true, product, uploadedImages: uploaded.map((item) => item.secure_url) });
+    return res.json({ success: true, product, uploadedImages: uploaded.map((item) => item.secure_url), cleanupPending: Number(cleanup.pendingCount || 0) > 0 });
   } catch {
-    const cleanup = await removeCloudinaryUploads(client, uploaded);
-    return res.status(503).json({ error: cleanup.failedCount
+    const cleanup = await removeCloudinaryUploads(client, uploaded, reservations);
+    return res.status(503).json({ error: (cleanup.failedCount || cleanup.deferredCount || cleanup.queuePersistenceFailed)
       ? "The images could not be saved. No images were attached to the product; some temporary provider files may need cleanup."
       : "The images could not be saved. Any incomplete upload was removed." });
   } finally {
+    if (renewalTimer) clearInterval(renewalTimer);
     await Promise.allSettled(files.map((file) => fs.unlink(file.path)));
+  }
+});
+
+router.delete("/products/:id/images", requireTrustedOrigin, requireAdmin, imageCleanupLimiter, async (req, res) => {
+  const assetUrl = typeof req.body?.assetUrl === "string" ? req.body.assetUrl : "";
+  if (!assetUrl || assetUrl.length > 2048) return res.status(400).json({ error: "Choose a valid product image to remove." });
+  try {
+    const product = await db.removeProductImage(req.params.id, assetUrl);
+    if (!product) return res.status(404).json({ error: "Product not found." });
+    let cleanup = { pendingCount: await db.countPendingCloudinaryImageDeletions() };
+    const client = getCloudinary();
+    if (client) cleanup = await runCloudinaryCleanup();
+    await writeAuditSafely({ adminId: req.adminId, adminEmail: req.adminEmail, action: "REMOVE_PRODUCT_IMAGE", productId: product.id, details: "Removed a product image" });
+    return res.json({ success: true, product, cleanupPending: cleanup.pendingCount > 0 });
+  } catch {
+    return res.status(503).json({ error: "The image could not be removed. Product records were preserved." });
   }
 });
 

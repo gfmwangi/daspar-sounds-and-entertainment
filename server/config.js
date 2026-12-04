@@ -141,6 +141,8 @@ export const config = Object.freeze({
   resendApiKey: process.env.RESEND_API_KEY || "",
   emailFrom: process.env.EMAIL_FROM || "",
   contactRecipientEmail: process.env.CONTACT_RECIPIENT_EMAIL || "dasparent@outlook.com",
+  adminSetupToken: process.env.ADMIN_SETUP_TOKEN?.trim() || "",
+  adminSetupTokenExpiresAt: process.env.ADMIN_SETUP_TOKEN_EXPIRES_AT?.trim() || "",
   staticDir: path.resolve(projectRoot, "dist/public"),
   clientDir: path.resolve(projectRoot, "client"),
   productAssetsDir: path.resolve(projectRoot, "client/public/assets/products"),

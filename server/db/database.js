@@ -210,24 +210,27 @@ export class Database {
 
   async updateProduct(id, updates) {
     return this.transaction(async (client) => {
-      const current = await this.getProductById(id, client);
+      const lockedProduct = await client.query(`SELECT ${productColumns} FROM products WHERE id=$1 FOR UPDATE`, [id]);
+      const current = mapProduct(lockedProduct.rows[0]);
       if (!current) return null;
       const category = updates.categoryId ? await this.getCategoryById(updates.categoryId) : {
         id: current.categoryId, label: current.categoryLabel, group: current.group,
       };
       if (!category) throw new Error("Choose a valid product category.");
 
+      const values = [id,
+        updates.name === undefined ? current.name : String(updates.name).trim(),
+        category.id, category.label, category.group,
+        updates.description === undefined ? current.description : String(updates.description).trim(),
+        JSON.stringify(updates.specifications === undefined ? current.specifications : updates.specifications)];
+      const imageUpdate = updates.images === undefined ? "" : `, images=$${values.push(JSON.stringify(updates.images))}::jsonb`;
+      values.push(updates.availability === undefined ? current.availability : updates.availability);
+      const availabilityParameter = values.length;
       const result = await client.query(
         `UPDATE products SET name=$2, category_id=$3, category_label=$4, product_group=$5,
-           description=$6, specifications=$7::jsonb, images=$8::jsonb, availability=$9, updated_at=NOW()
+           description=$6, specifications=$7::jsonb${imageUpdate}, availability=$${availabilityParameter}, updated_at=NOW()
          WHERE id=$1 RETURNING ${productColumns}`,
-        [id,
-          updates.name === undefined ? current.name : String(updates.name).trim(),
-          category.id, category.label, category.group,
-          updates.description === undefined ? current.description : String(updates.description).trim(),
-          JSON.stringify(updates.specifications === undefined ? current.specifications : updates.specifications),
-          JSON.stringify(updates.images === undefined ? current.images : updates.images),
-          updates.availability === undefined ? current.availability : updates.availability],
+        values,
       );
       return mapProduct(result.rows[0]);
     });
@@ -242,40 +245,115 @@ export class Database {
     return this.transaction(async (client) => {
       const product = await client.query("SELECT id FROM products WHERE id=$1 FOR UPDATE", [id]);
       if (product.rowCount === 0) return null;
-      const queued = await client.query(
-        `INSERT INTO pending_cloudinary_image_deletions(provider_public_id)
-         SELECT provider_public_id FROM product_image_assets WHERE product_id=$1
-         ON CONFLICT(provider_public_id) DO NOTHING
-         RETURNING provider_public_id`,
-        [id],
-      );
+      const assets = await client.query("SELECT provider_public_id FROM product_image_assets WHERE product_id=$1", [id]);
+      const publicIds = assets.rows.map((row) => row.provider_public_id).sort();
+      for (const publicId of publicIds) await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${publicId}`]);
+      let queuedCount = 0;
+      for (const publicId of publicIds) {
+        const queued = await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason)
+          SELECT $1, 'deletion' WHERE NOT EXISTS (SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 AND product_id<>$2)
+          ON CONFLICT(provider_public_id) DO NOTHING RETURNING provider_public_id`, [publicId, id]);
+        queuedCount += queued.rowCount;
+      }
       await client.query("DELETE FROM products WHERE id=$1", [id]);
-      return { id, queuedImageCount: queued.rowCount };
+      return { id, queuedImageCount: queuedCount };
     });
   }
 
-  async queueCloudinaryImageDeletions(publicIds) {
-    const uniqueIds = [...new Set((publicIds || []).filter((id) => typeof id === "string" && id.length > 0 && id.length <= 512))];
+  async queueCloudinaryImageDeletions(publicIds, { uncertainUpload = false } = {}) {
+    const uniqueIds = [...new Set((publicIds || []).filter((id) => typeof id === "string" && id.length > 0))];
     if (uniqueIds.length === 0) return 0;
     return this.transaction(async (client) => {
       let inserted = 0;
       for (const publicId of uniqueIds) {
-        const result = await client.query(
-          "INSERT INTO pending_cloudinary_image_deletions(provider_public_id) VALUES($1) ON CONFLICT(provider_public_id) DO NOTHING",
-          [publicId],
-        );
+        const reason = uncertainUpload ? "uncertain_upload" : "deletion";
+        const result = await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason, uncertain_since)
+          VALUES($1,$2,CASE WHEN $2='uncertain_upload' THEN NOW() ELSE NULL END) ON CONFLICT(provider_public_id) DO NOTHING`, [publicId, reason]);
         inserted += result.rowCount;
+        if (uncertainUpload) await client.query(`UPDATE pending_cloudinary_image_deletions
+          SET cleanup_reason='uncertain_upload', uncertain_since=COALESCE(uncertain_since,NOW()) WHERE provider_public_id=$1`, [publicId]);
       }
       return inserted;
     });
   }
 
-  async getPendingCloudinaryImageDeletions(limit = 100) {
+  async reserveCloudinaryImageUploads(productId, reservations) {
+    return this.transaction(async (client) => {
+      if (!(await client.query("SELECT id FROM products WHERE id=$1 FOR UPDATE", [productId])).rowCount) return false;
+      for (const item of [...reservations].sort((a, b) => a.providerPublicId.localeCompare(b.providerPublicId))) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${item.providerPublicId}`]);
+        const exists = await client.query(`SELECT 1 FROM product_image_assets WHERE provider_public_id=$1
+          UNION ALL SELECT 1 FROM pending_cloudinary_image_deletions WHERE provider_public_id=$1
+          UNION ALL SELECT 1 FROM cloudinary_image_upload_reservations WHERE provider_public_id=$1 LIMIT 1`, [item.providerPublicId]);
+        if (exists.rowCount) return false;
+      }
+      for (const item of reservations) {
+        await client.query(`INSERT INTO cloudinary_image_upload_reservations(provider_public_id,reservation_token,product_id,expires_at)
+          VALUES($1,$2,$3,NOW()+INTERVAL '15 minutes')`, [item.providerPublicId, item.reservationToken, productId]);
+      }
+      return true;
+    });
+  }
+
+  async renewCloudinaryImageUploadReservations(publicIds, reservationToken) {
+    const result = await this.pool.query(`UPDATE cloudinary_image_upload_reservations SET expires_at=NOW()+INTERVAL '15 minutes'
+      WHERE provider_public_id=ANY($1::text[]) AND reservation_token=$2 AND expires_at>NOW()`, [publicIds, reservationToken]);
+    return result.rowCount;
+  }
+
+  async failCloudinaryImageUploadReservations(reservations, { uncertainUpload = true } = {}) {
+    return this.transaction(async (client) => {
+      let queued = 0;
+      for (const item of [...reservations].sort((a, b) => a.providerPublicId.localeCompare(b.providerPublicId))) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${item.providerPublicId}`]);
+        const removed = await client.query(`DELETE FROM cloudinary_image_upload_reservations
+          WHERE provider_public_id=$1 AND reservation_token=$2 RETURNING provider_public_id`, [item.providerPublicId, item.reservationToken]);
+        if (removed.rowCount) {
+          const reason = uncertainUpload ? "uncertain_upload" : "deletion";
+          const inserted = await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason, uncertain_since)
+            VALUES($1,$2,CASE WHEN $2='uncertain_upload' THEN NOW() ELSE NULL END)
+            ON CONFLICT(provider_public_id) DO NOTHING RETURNING provider_public_id`, [item.providerPublicId, reason]);
+          queued += inserted.rowCount;
+          if (uncertainUpload) await client.query(`UPDATE pending_cloudinary_image_deletions
+            SET cleanup_reason='uncertain_upload', uncertain_since=COALESCE(uncertain_since,NOW()) WHERE provider_public_id=$1`, [item.providerPublicId]);
+        }
+      }
+      return queued;
+    });
+  }
+
+  async getCloudinaryCleanupCandidates(limit = 100, { bypassBackoff = false } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number.parseInt(limit, 10) || 100, 500));
+    const result = await this.pool.query(`
+      SELECT provider_public_id AS "providerPublicId" FROM pending_cloudinary_image_deletions
+      WHERE ($2::boolean OR retry_after IS NULL OR retry_after<=NOW())
+        AND (cleanup_started_at IS NULL OR cleanup_started_at<=NOW()-INTERVAL '10 minutes')
+      UNION
+      SELECT provider_public_id AS "providerPublicId" FROM cloudinary_image_upload_reservations WHERE expires_at<=NOW()
+      ORDER BY "providerPublicId" LIMIT $1`, [safeLimit, bypassBackoff]);
+    return result.rows;
+  }
+
+  async countCloudinaryCleanupCandidates({ bypassBackoff = false } = {}) {
+    const result = await this.pool.query(`SELECT COUNT(*)::int AS count FROM (
+      SELECT provider_public_id FROM pending_cloudinary_image_deletions
+      WHERE ($1::boolean OR retry_after IS NULL OR retry_after<=NOW())
+        AND (cleanup_started_at IS NULL OR cleanup_started_at<=NOW()-INTERVAL '10 minutes')
+      UNION SELECT provider_public_id FROM cloudinary_image_upload_reservations WHERE expires_at<=NOW()
+    ) eligible`, [bypassBackoff]);
+    return result.rows[0].count;
+  }
+
+  async getPendingCloudinaryImageDeletions(limit = 100, { readyOnly = false } = {}) {
     const safeLimit = Math.max(1, Math.min(Number.parseInt(limit, 10) || 100, 500));
     const result = await this.pool.query(
-      `SELECT provider_public_id AS "providerPublicId" FROM pending_cloudinary_image_deletions
+      `SELECT provider_public_id AS "providerPublicId", queued_at AS "queuedAt", attempts,
+              last_attempt_at AS "lastAttemptAt", retry_after AS "retryAfter",
+              cleanup_reason AS "cleanupReason", uncertain_since AS "uncertainSince",
+              (cleanup_started_at > NOW()-INTERVAL '10 minutes') AS "cleanupInProgress" FROM pending_cloudinary_image_deletions
+       WHERE ($2::boolean = FALSE OR retry_after IS NULL OR retry_after <= NOW())
        ORDER BY queued_at ASC LIMIT $1`,
-      [safeLimit],
+      [safeLimit, readyOnly],
     );
     return result.rows;
   }
@@ -296,14 +374,119 @@ export class Database {
     return result.rows[0].count;
   }
 
+  async countActiveCloudinaryImageUploadReservations() {
+    const result = await this.pool.query("SELECT COUNT(*)::int AS count FROM cloudinary_image_upload_reservations WHERE expires_at>NOW()");
+    return result.rows[0].count;
+  }
+
+  async getCloudinaryCleanupStatus() {
+    const [queuedCount, expiredReservations, pending, eligible, reservations, next, uncertain] = await Promise.all([
+      this.countPendingCloudinaryImageDeletions(),
+      this.pool.query("SELECT COUNT(*)::int AS count FROM cloudinary_image_upload_reservations WHERE expires_at<=NOW()"),
+      this.getPendingCloudinaryImageDeletions(100),
+      this.countCloudinaryCleanupCandidates(),
+      this.pool.query("SELECT COUNT(*)::int AS count FROM cloudinary_image_upload_reservations WHERE expires_at>NOW()"),
+      this.pool.query(`SELECT MIN(ready_at) AS "nextEligibleAt" FROM (
+        SELECT GREATEST(COALESCE(retry_after, queued_at),
+          COALESCE(cleanup_started_at + INTERVAL '10 minutes', '-infinity'::timestamptz)) AS ready_at
+        FROM pending_cloudinary_image_deletions
+        UNION ALL SELECT expires_at AS ready_at FROM cloudinary_image_upload_reservations
+      ) pending WHERE ready_at>NOW()`),
+      this.pool.query(`SELECT COUNT(*)::int AS count, MIN(created_at) AS "oldestSince" FROM (
+        SELECT provider_public_id, MIN(created_at) AS created_at FROM (
+          SELECT provider_public_id, COALESCE(uncertain_since, queued_at) AS created_at
+          FROM pending_cloudinary_image_deletions WHERE cleanup_reason='uncertain_upload'
+          UNION ALL
+          SELECT provider_public_id, created_at FROM cloudinary_image_upload_reservations WHERE expires_at<=NOW()
+        ) upload_work GROUP BY provider_public_id
+      ) unresolved_uploads`),
+    ]);
+    const expiredReservationCount = expiredReservations.rows[0].count;
+    return { count: queuedCount + expiredReservationCount, queuedCount, expiredReservations: expiredReservationCount, pending,
+      eligibleCount: eligible, activeReservations: reservations.rows[0].count, nextEligibleAt: next.rows[0].nextEligibleAt,
+      uncertainUploads: uncertain.rows[0].count, oldestUncertainUploadAt: uncertain.rows[0].oldestSince };
+  }
+
+  async hasCloudinaryImageReference(publicId) {
+    const result = await this.pool.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 LIMIT 1", [publicId]);
+    return result.rowCount > 0;
+  }
+
+  async withCloudinaryCleanupLock(callback) {
+    const client = await this.pool.connect();
+    let locked = false;
+    try {
+      const result = await client.query("SELECT pg_try_advisory_lock(hashtext($1)) AS locked", ["daspar:cloudinary-cleanup-worker"]);
+      locked = result.rows[0]?.locked === true;
+      if (!locked) return { skipped: true };
+      return await callback();
+    } finally {
+      if (locked) await client.query("SELECT pg_advisory_unlock(hashtext($1))", ["daspar:cloudinary-cleanup-worker"]).catch(() => {});
+      client.release();
+    }
+  }
+
+  async withCloudinaryPublicIdLock(publicId, callback) {
+    const client = await this.pool.connect();
+    let locked = false;
+    try {
+      const key = `daspar:cloudinary:${publicId}`;
+      await client.query("SELECT pg_advisory_lock(hashtext($1))", [key]);
+      locked = true;
+      const referenced = await client.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 LIMIT 1", [publicId]);
+      if (referenced.rowCount) {
+        await client.query("BEGIN");
+        try {
+          await client.query("DELETE FROM cloudinary_image_upload_reservations WHERE provider_public_id=$1 AND expires_at<=NOW()", [publicId]);
+          await client.query("DELETE FROM pending_cloudinary_image_deletions WHERE provider_public_id=$1", [publicId]);
+          await client.query("COMMIT");
+        } catch (error) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw error;
+        }
+        return { referenced: true };
+      }
+      const reservation = await client.query(`SELECT expires_at>NOW() AS active FROM cloudinary_image_upload_reservations
+        WHERE provider_public_id=$1 FOR UPDATE`, [publicId]);
+      if (reservation.rowCount && reservation.rows[0].active) return { reserved: true };
+      if (reservation.rowCount) {
+        await client.query("BEGIN");
+        try {
+          await client.query("DELETE FROM cloudinary_image_upload_reservations WHERE provider_public_id=$1 AND expires_at<=NOW()", [publicId]);
+          await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason, uncertain_since)
+            VALUES($1, 'uncertain_upload', NOW()) ON CONFLICT(provider_public_id) DO UPDATE
+            SET cleanup_reason='uncertain_upload', uncertain_since=COALESCE(pending_cloudinary_image_deletions.uncertain_since, NOW())`, [publicId]);
+          await client.query("COMMIT");
+        } catch (error) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw error;
+        }
+      }
+      return await callback(client);
+    } finally {
+      if (locked) await client.query("SELECT pg_advisory_unlock(hashtext($1))", [`daspar:cloudinary:${publicId}`]).catch(() => {});
+      client.release();
+    }
+  }
+
   async addProductImage(id, { assetUrl, providerPublicId }) {
     return this.addProductImages(id, [{ assetUrl, providerPublicId }]);
   }
 
-  async addProductImages(id, assets) {
+  async addProductImages(id, assets, { reservationToken = null } = {}) {
     return this.transaction(async (client) => {
       const locked = await client.query("SELECT images FROM products WHERE id=$1 FOR UPDATE", [id]);
       if (locked.rowCount === 0) return null;
+      for (const publicId of [...new Set(assets.map((asset) => asset.providerPublicId))].sort()) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${publicId}`]);
+        if (reservationToken) {
+          const reservation = await client.query(`SELECT 1 FROM cloudinary_image_upload_reservations
+            WHERE provider_public_id=$1 AND reservation_token=$2 AND product_id=$3 AND expires_at>NOW() FOR UPDATE`, [publicId, reservationToken, id]);
+          if (!reservation.rowCount) throw new Error("The image upload reservation expired or is no longer owned by this request.");
+        }
+        const shared = await client.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 AND product_id<>$2 LIMIT 1", [publicId, id]);
+        if (shared.rowCount) throw new Error("Cloudinary public ID is already attached to another product.");
+      }
       const images = Array.isArray(locked.rows[0].images) ? locked.rows[0].images : [];
       for (const asset of assets) {
         if (!images.includes(asset.assetUrl)) images.push(asset.assetUrl);
@@ -317,6 +500,7 @@ export class Database {
       const publicIds = assets.map((asset) => asset.providerPublicId).filter((publicId) => typeof publicId === "string" && publicId.length > 0);
       if (publicIds.length > 0) {
         await client.query("DELETE FROM pending_cloudinary_image_deletions WHERE provider_public_id=ANY($1::text[])", [publicIds]);
+        if (reservationToken) await client.query("DELETE FROM cloudinary_image_upload_reservations WHERE provider_public_id=ANY($1::text[]) AND reservation_token=$2", [publicIds, reservationToken]);
       }
       return this.getProductById(id, client);
     });
@@ -325,6 +509,72 @@ export class Database {
   async getUploadedImageAssets(productId) {
     const result = await this.pool.query("SELECT provider_public_id AS \"providerPublicId\" FROM product_image_assets WHERE product_id=$1", [productId]);
     return result.rows;
+  }
+
+  async replaceProductImages(id, assets, { reservationToken = null } = {}) {
+    return this.transaction(async (client) => {
+      const product = await client.query("SELECT images FROM products WHERE id=$1 FOR UPDATE", [id]);
+      if (!product.rowCount) return null;
+      const old = await client.query("SELECT provider_public_id FROM product_image_assets WHERE product_id=$1", [id]);
+      const allIds = [...new Set([...old.rows.map((row) => row.provider_public_id), ...assets.map((asset) => asset.providerPublicId)])].sort();
+      for (const publicId of allIds) await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${publicId}`]);
+      if (reservationToken) {
+        for (const asset of assets) {
+          const reservation = await client.query(`SELECT 1 FROM cloudinary_image_upload_reservations
+            WHERE provider_public_id=$1 AND reservation_token=$2 AND product_id=$3 AND expires_at>NOW() FOR UPDATE`, [asset.providerPublicId, reservationToken, id]);
+          if (!reservation.rowCount) throw new Error("The image upload reservation expired or is no longer owned by this request.");
+        }
+      }
+      for (const asset of assets) {
+        const shared = await client.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 AND product_id<>$2 LIMIT 1", [asset.providerPublicId, id]);
+        if (shared.rowCount) throw new Error("Cloudinary public ID is already attached to another product.");
+      }
+      const incomingIds = new Set(assets.map((asset) => asset.providerPublicId));
+      for (const { provider_public_id: publicId } of old.rows) {
+        if (incomingIds.has(publicId)) continue;
+        const other = await client.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 AND product_id<>$2 LIMIT 1", [publicId, id]);
+        if (!other.rowCount) await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason)
+          VALUES($1, 'deletion') ON CONFLICT(provider_public_id) DO NOTHING`, [publicId]);
+      }
+      await client.query("DELETE FROM product_image_assets WHERE product_id=$1", [id]);
+      const images = assets.map((asset) => asset.assetUrl);
+      for (const asset of assets) await client.query(`INSERT INTO product_image_assets(id, product_id, asset_url, provider, provider_public_id)
+        VALUES($1,$2,$3,'cloudinary',$4)`, [crypto.randomUUID(), id, asset.assetUrl, asset.providerPublicId]);
+      await client.query("UPDATE products SET images=$2::jsonb,updated_at=NOW() WHERE id=$1", [id, JSON.stringify(images)]);
+      if (assets.length) {
+        await client.query("DELETE FROM pending_cloudinary_image_deletions WHERE provider_public_id=ANY($1::text[])", [assets.map((asset) => asset.providerPublicId)]);
+        if (reservationToken) await client.query("DELETE FROM cloudinary_image_upload_reservations WHERE provider_public_id=ANY($1::text[]) AND reservation_token=$2", [assets.map((asset) => asset.providerPublicId), reservationToken]);
+      }
+      return this.getProductById(id, client);
+    });
+  }
+
+  async removeProductImage(id, assetUrl) {
+    return this.transaction(async (client) => {
+      const product = await client.query("SELECT images FROM products WHERE id=$1 FOR UPDATE", [id]);
+      if (!product.rowCount) return null;
+      const asset = await client.query("SELECT provider_public_id FROM product_image_assets WHERE product_id=$1 AND asset_url=$2 FOR UPDATE", [id, assetUrl]);
+      const images = (Array.isArray(product.rows[0].images) ? product.rows[0].images : []).filter((url) => url !== assetUrl);
+      if (asset.rowCount) {
+        const publicId = asset.rows[0].provider_public_id;
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${publicId}`]);
+        await client.query("DELETE FROM product_image_assets WHERE product_id=$1 AND asset_url=$2", [id, assetUrl]);
+        const shared = await client.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 LIMIT 1", [publicId]);
+        if (!shared.rowCount) await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason)
+          VALUES($1, 'deletion') ON CONFLICT(provider_public_id) DO NOTHING`, [publicId]);
+      }
+      await client.query("UPDATE products SET images=$2::jsonb,updated_at=NOW() WHERE id=$1", [id, JSON.stringify(images)]);
+      return this.getProductById(id, client);
+    });
+  }
+
+  async getProductImageAssets(productId) {
+    const result = await this.pool.query(`SELECT asset_url AS "assetUrl", provider, provider_public_id AS "providerPublicId"
+      FROM product_image_assets WHERE product_id=$1 ORDER BY created_at,id`, [productId]);
+    const product = await this.getProductById(productId);
+    if (!product) return null;
+    const byUrl = new Map(result.rows.map((asset) => [asset.assetUrl, asset]));
+    return product.images.map((assetUrl, index) => ({ assetUrl, ...(byUrl.get(assetUrl) || { provider: "legacy", providerPublicId: null }), primary: index === 0 }));
   }
 
   async getAdminByEmail(email) {
@@ -602,11 +852,13 @@ export class Database {
       await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`rate:${digest}`]);
       await client.query("DELETE FROM rate_limit_events WHERE occurred_at < NOW() - ($1::int * INTERVAL '1 second')", [windowSeconds]);
       const countResult = await client.query(
-        `SELECT COUNT(*)::int AS count FROM rate_limit_events
+        `SELECT COUNT(*)::int AS count,
+                GREATEST(1, CEIL(EXTRACT(EPOCH FROM (MIN(occurred_at) + ($2::int * INTERVAL '1 second') - NOW()))))::int AS retry_after
+         FROM rate_limit_events
          WHERE bucket_hash=$1 AND occurred_at >= NOW() - ($2::int * INTERVAL '1 second')`, [digest, windowSeconds],
       );
       const count = countResult.rows[0].count;
-      if (count >= maxHits) return { allowed: false, remaining: 0, retryAfter: windowSeconds };
+      if (count >= maxHits) return { allowed: false, remaining: 0, retryAfter: countResult.rows[0].retry_after || windowSeconds };
       await client.query("INSERT INTO rate_limit_events(bucket_hash) VALUES($1)", [digest]);
       return { allowed: true, remaining: maxHits - count - 1, retryAfter: 0 };
     });

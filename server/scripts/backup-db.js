@@ -5,17 +5,17 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 import { config } from "../config.js";
-import { backupEncryptionKey, backupKeyId, backupRetentionDays, postgresClientEnvironment } from "./backup-helpers.js";
+import {
+  backupEncryptionKey,
+  backupKeyId,
+  backupRetentionDays,
+  postgresClientEnvironment,
+  PostgresUtilityError,
+  waitForPostgresUtility,
+} from "./backup-helpers.js";
 
 const headerPrefix = Buffer.from("DASPARBK1", "ascii");
 const backupDirectory = path.resolve(config.projectRoot, process.env.BACKUP_DIR || "backups");
-
-function waitForSuccessfulExit(child, binary) {
-  return new Promise((resolve, reject) => {
-    child.once("error", () => reject(new Error(`${binary} could not be started. Install the PostgreSQL client tools and retry.`)));
-    child.once("close", (code) => code === 0 ? resolve() : reject(new Error(`${binary} failed with exit code ${code ?? "unknown"}.`)));
-  });
-}
 
 async function pruneExpiredBackups() {
   const cutoff = Date.now() - backupRetentionDays() * 24 * 60 * 60 * 1000;
@@ -56,11 +56,12 @@ async function createBackup() {
       output.once("error", reject);
     });
     if (!output.write(header)) await new Promise((resolve, reject) => { output.once("drain", resolve); output.once("error", reject); });
+    const postgresEnvironment = postgresClientEnvironment();
     child = spawn("pg_dump", ["--format=custom", "--no-owner", "--no-acl", "--no-password"], {
-      env: postgresClientEnvironment(),
-      stdio: ["ignore", "pipe", "ignore"],
+      env: postgresEnvironment,
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    const processDone = waitForSuccessfulExit(child, "pg_dump");
+    const processDone = waitForPostgresUtility(child, "pg_dump", postgresEnvironment);
     const streamDone = pipeline(child.stdout, cipher, output);
     await Promise.all([processDone, streamDone]);
     await fs.appendFile(temporary, cipher.getAuthTag(), { mode: 0o600 });
@@ -70,11 +71,12 @@ async function createBackup() {
     let retentionCleanupFailed = false;
     try { removed = await pruneExpiredBackups(); } catch { retentionCleanupFailed = true; }
     return { filename, removed, retentionCleanupFailed };
-  } catch {
+  } catch (error) {
     child?.kill("SIGTERM");
     output.destroy();
     await fs.rm(temporary, { force: true }).catch(() => {});
-    throw new Error("Encrypted database backup failed. Check PostgreSQL client availability, database access, and private backup settings; no unencrypted dump was retained.");
+    const diagnostic = error instanceof PostgresUtilityError ? ` ${error.message}` : "";
+    throw new Error(`Encrypted database backup failed. Check PostgreSQL client availability, database access, and private backup settings; no unencrypted dump was retained.${diagnostic}`);
   }
 }
 

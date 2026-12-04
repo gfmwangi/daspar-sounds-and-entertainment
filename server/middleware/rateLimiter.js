@@ -37,9 +37,39 @@ export const setupLimiter = databaseRateLimiter({
   message: "Administrator setup attempts are temporarily limited. Please wait before trying again.",
 });
 
+export function contactRateLimitPolicy({ isProduction, nodeEnv, maxAttempts }) {
+  return {
+    keyPrefix: isProduction ? "contact" : `contact:${nodeEnv}`,
+    maxHits: isProduction ? maxAttempts : Math.max(maxAttempts, 20),
+  };
+}
+
+const contactPolicy = contactRateLimitPolicy({
+  isProduction: config.isProduction,
+  nodeEnv: config.nodeEnv,
+  maxAttempts: config.contactMaxAttempts,
+});
+
 export const contactLimiter = databaseRateLimiter({
-  buckets: [{ key: (req) => `contact:${req.ip || "unknown"}`, maxHits: config.contactMaxAttempts, windowSeconds: config.contactWindowSeconds }],
+  buckets: [{
+    key: (req) => `${contactPolicy.keyPrefix}:${req.ip || "unknown"}`,
+    maxHits: contactPolicy.maxHits,
+    windowSeconds: config.contactWindowSeconds,
+  }],
   message: "Too many contact submissions. Please try again later.",
+});
+
+export const imageUploadLimiter = databaseRateLimiter({
+  buckets: [
+    { key: (req) => `image-upload-admin:${req.adminId || "unknown"}`, maxHits: 12, windowSeconds: 900 },
+    { key: (req) => `image-upload-ip:${req.ip || "unknown"}`, maxHits: 20, windowSeconds: 900 },
+  ],
+  message: "Too many image upload requests. Please wait before trying again.",
+});
+
+export const imageCleanupLimiter = databaseRateLimiter({
+  buckets: [{ key: (req) => `image-cleanup-admin:${req.adminId || "unknown"}`, maxHits: 10, windowSeconds: 900 }],
+  message: "Too many image cleanup requests. Please wait before trying again.",
 });
 
 export const recoveryLimiter = databaseRateLimiter({

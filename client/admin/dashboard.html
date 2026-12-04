@@ -63,6 +63,10 @@
             <article class="dashboard-stat"><span>PRODUCT PHOTOS</span><strong data-stat-photos>—</strong><small>Live database count</small></article>
             <article class="dashboard-stat dashboard-stat--highlight"><span>DELIVERY COVERAGE</span><strong>Kenya-wide</strong><small>Countrywide delivery</small></article>
           </div>
+          <section class="admin-panel image-cleanup-panel" aria-labelledby="image-cleanup-title">
+            <div class="admin-panel__heading"><div><h2 id="image-cleanup-title">Image storage cleanup</h2><p id="image-cleanup-status" role="status" aria-live="polite">Checking pending cleanup…</p></div><button class="button button--outline" type="button" id="retry-image-cleanup">Retry pending cleanup</button></div>
+            <ul id="image-cleanup-list" class="image-cleanup-list" hidden></ul>
+          </section>
           <div class="admin-panel" id="products-view">
             <div class="admin-panel__heading">
               <div><h2>Product catalogue</h2><p>Review and organize product names, details, availability, and images.</p></div>
@@ -141,7 +145,8 @@
               <div class="form-field admin-form-grid__wide"><label for="product-description">Full description</label><textarea id="product-description" name="description" rows="4"></textarea></div>
               <div class="form-field admin-form-grid__wide"><label for="product-specs">Specifications and features</label><textarea id="product-specs" name="specifications" rows="4" placeholder="Enter product specifications."></textarea></div>
               <div class="form-field"><label for="product-availability">Availability</label><select id="product-availability" name="availability"><option value="pending">Status not listed</option><option value="in_stock">Available</option><option value="out_of_stock">Unavailable</option></select></div>
-              <div class="form-field"><label for="product-photo">Product photos</label><input id="product-photo" name="photos" type="file" accept="image/*" multiple aria-describedby="photo-help"><small id="photo-help">Select product photos to attach to this item.</small></div>
+              <div class="form-field admin-form-grid__wide"><label>Current product images</label><p class="admin-muted" id="current-images-help">The first image is the primary image shown in the catalogue.</p><div id="current-product-images" class="admin-product-images" aria-describedby="current-images-help"></div></div>
+              <div class="form-field admin-form-grid__wide"><label for="product-photo">New product photos</label><input id="product-photo" name="photos" type="file" accept="image/jpeg,image/png,image/webp,image/avif" multiple aria-describedby="photo-help selected-photo-status"><small id="photo-help">For a new product, selected photos are added; the first becomes the primary image. When editing, selected photos replace all current photos. Leave empty to keep the existing images.</small><p id="selected-photo-status" class="admin-muted" role="status" aria-live="polite">No new photos selected.</p></div>
             </div>
             <div class="admin-form-actions"><button class="button button--outline" type="button" data-back-overview>Cancel</button><button class="button button--primary" type="submit">Save product</button></div>
             <p class="form-status" id="admin-form-status" role="status" aria-live="polite"></p>
