@@ -10,6 +10,12 @@ import { db } from "./db/database.js";
 import publicRoutes from "./routes/public.js";
 import adminRoutes from "./routes/admin.js";
 
+function setHtmlNoCacheHeaders(res) {
+  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+}
+
 export function createApp() {
   const app = express();
   app.disable("x-powered-by");
@@ -79,11 +85,20 @@ export function createApp() {
     ["/admin/forgot-password", "admin/forgot-password.html"],
     ["/admin/reset-password", "admin/reset-password.html"],
   ]) {
-    app.get(route, (req, res) => res.sendFile(path.resolve(config.staticDir, file)));
+    app.get(route, (req, res) => {
+      setHtmlNoCacheHeaders(res);
+      return res.sendFile(path.resolve(config.staticDir, file));
+    });
   }
 
   if (fs.existsSync(config.staticDir)) {
-    app.use(express.static(config.staticDir, { fallthrough: true, index: "index.html" }));
+    app.use(express.static(config.staticDir, {
+      fallthrough: true,
+      index: "index.html",
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith(".html")) setHtmlNoCacheHeaders(res);
+      },
+    }));
     const knownPages = new Set(["products", "services", "delivery", "contact", "admin/login", "admin/setup", "admin/dashboard", "admin/forgot-password", "admin/reset-password"]);
     app.get("*", (req, res, next) => {
       if (req.method !== "GET" && req.method !== "HEAD") return next();
@@ -93,9 +108,13 @@ export function createApp() {
       } catch {
         return res.status(400).send("Invalid URL.");
       }
-      if (page === "") return res.sendFile(path.resolve(config.staticDir, "index.html"));
+      if (page === "") {
+        setHtmlNoCacheHeaders(res);
+        return res.sendFile(path.resolve(config.staticDir, "index.html"));
+      }
       if (page.endsWith(".html")) page = page.slice(0, -5);
       if (!knownPages.has(page)) return res.status(404).send("Page not found.");
+      setHtmlNoCacheHeaders(res);
       return res.sendFile(path.resolve(config.staticDir, `${page}.html`));
     });
   }
