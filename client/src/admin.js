@@ -59,7 +59,10 @@ if (loginForm) {
     const password = loginForm.elements.password?.value;
 
     if (!email || !password) {
-      if (status) status.textContent = "Please provide both email address and password.";
+      if (status) {
+        status.textContent = "Please provide both email address and password.";
+        status.style.color = "#dc2626";
+      }
       return;
     }
 
@@ -80,7 +83,7 @@ if (loginForm) {
 
       if (response.ok && result.authenticated) {
         if (status) status.textContent = "Sign-in successful. Loading dashboard...";
-        window.location.href = `${import.meta.env.BASE_URL}admin/dashboard.html`;
+        window.location.replace(`${import.meta.env.BASE_URL}admin/dashboard.html`);
       } else {
         if (status) {
           status.textContent = result.message || result.error || "Invalid email or password.";
@@ -94,6 +97,7 @@ if (loginForm) {
       }
     }
   });
+
 }
 
 /* One-time first-administrator setup. Public registration stays unavailable after first use. */
@@ -159,6 +163,7 @@ if (setupForm) {
   });
 
 }
+
 
 /* ---------------------------------------------------------
  * 2. Admin Dashboard Handler

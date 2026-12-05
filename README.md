@@ -12,7 +12,7 @@ The production-readiness changes are kept on a separate feature branch and are n
 
 DASPAR supplies electronics and public-address (PA) systems, with countrywide delivery in Kenya. Services include PA systems, sound engineering, installation and maintenance, CCTV installation, speaker repairs, electrical and electronics maintenance, and electrical engineering.
 
-Business email: `dasparent@outlook.com`. Phone: `+254 706 892 739` and `+254 745 494 350`. WhatsApp inquiries use `+254 745 494 350`. Business hours: Monday–Friday, 8:00 AM–7:00 PM; Saturday, 9:00 AM–6:30 PM; Sunday closed. Business location: Strowburg Building, Ground Floor, next to Safaricom Main Office, Eldoret CBD. Please contact DASPAR before arranging a visit.
+Business email: `dasparent@outlook.com`. Phone: `+254 706 892 739` and `+254 745 494 350`. WhatsApp inquiries use `+254 745 494 350`. Business hours: Monday–Friday, 8:00 AM–7:00 PM; Saturday, 9:00 AM–6:30 PM; Sunday closed. Business location: Strowburg Building, Ground Floor, next to Safaricom Main Office, Eldoret CBD. Customers are welcome for walk-in visits.
 
 ## Application and data
 
