@@ -1,3 +1,5 @@
+import { apiFetch } from "./api.js";
+
 const form = document.querySelector("#contact-form");
 if (form) {
   const status = document.querySelector("#form-status");
@@ -54,7 +56,7 @@ if (form) {
     if (submitButton) submitButton.disabled = true;
 
     try {
-      const response = await fetch("/api/contact-inquiries", {
+      const response = await apiFetch("/api/contact-inquiries", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(inquiry),

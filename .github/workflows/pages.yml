@@ -39,6 +39,8 @@ jobs:
         run: npm rebuild esbuild --ignore-scripts=false
 
       - name: Build static site
+        env:
+          VITE_API_BASE_URL: https://daspar-sounds-and-entertainment.onrender.com
         run: npm run build:pages
 
       - name: Configure GitHub Pages

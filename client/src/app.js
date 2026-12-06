@@ -1,3 +1,5 @@
+import { apiFetch } from "./api.js";
+
 const menuToggle = document.querySelector("[data-menu-toggle]");
 const primaryNav = document.querySelector("[data-primary-nav]");
 
@@ -23,7 +25,7 @@ if (year) year.textContent = String(new Date().getFullYear());
 async function showAdminReturnLink() {
   if (window.location.pathname.includes("/admin/")) return;
   try {
-    const response = await fetch("/api/admin/session", { credentials: "include", cache: "no-store" });
+    const response = await apiFetch("/api/admin/session", { credentials: "include", cache: "no-store" });
     if (!response.ok) return;
     const session = await response.json();
     if (!session.authenticated) return;

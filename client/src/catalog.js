@@ -1,4 +1,5 @@
 import { PRODUCT_CATEGORIES, PRODUCTS, getProductById } from "./data/products.js";
+import { apiFetch } from "./api.js";
 
 const grid = document.querySelector("#product-grid");
 if (grid) {
@@ -157,8 +158,8 @@ if (grid) {
   async function syncFromBackend() {
     try {
       const [prodRes, catRes] = await Promise.all([
-        fetch("/api/public/products", { cache: "no-store" }),
-        fetch("/api/public/categories", { cache: "no-store" }),
+        apiFetch("/api/public/products", { cache: "no-store" }),
+        apiFetch("/api/public/categories", { cache: "no-store" }),
       ]);
       if (!prodRes.ok || !catRes.ok) return;
       const [data, cats] = await Promise.all([prodRes.json(), catRes.json()]);

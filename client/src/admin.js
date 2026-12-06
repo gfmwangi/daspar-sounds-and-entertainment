@@ -1,3 +1,5 @@
+import { apiFetch } from "./api.js";
+
 const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 })[char]);
@@ -27,8 +29,8 @@ if (loginForm) {
     }
   } else {
     Promise.all([
-      fetch("/api/admin/session", { credentials: "include", cache: "no-store" }),
-      fetch("/api/admin/setup/status", { credentials: "include", cache: "no-store" }),
+      apiFetch("/api/admin/session", { credentials: "include", cache: "no-store" }),
+      apiFetch("/api/admin/setup/status", { credentials: "include", cache: "no-store" }),
     ]).then(async ([sessionResponse, setupResponse]) => {
       if (!sessionResponse.ok || !setupResponse.ok) throw new Error("Sign-in service unavailable.");
       const [session, setup] = await Promise.all([sessionResponse.json(), setupResponse.json()]);
@@ -72,7 +74,7 @@ if (loginForm) {
     }
 
     try {
-      const response = await fetch("/api/admin/session", {
+      const response = await apiFetch("/api/admin/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
@@ -113,7 +115,7 @@ if (setupForm) {
   if (onGitHubPages) {
     if (note) { note.dataset.state = "unavailable"; note.textContent = "One-time setup is unavailable on GitHub Pages because it only hosts static files. No credentials have been submitted."; }
   } else {
-    fetch("/api/admin/setup/status", { credentials: "include", cache: "no-store" }).then(async (response) => {
+    apiFetch("/api/admin/setup/status", { credentials: "include", cache: "no-store" }).then(async (response) => {
       if (!response.ok) throw new Error("The setup service is unavailable.");
       const setup = await response.json();
       if (setup.setupComplete) {
@@ -142,7 +144,7 @@ if (setupForm) {
     controls.forEach((control) => { control.disabled = true; });
     if (status) status.textContent = "Creating the first administrator account…";
     try {
-      const response = await fetch("/api/admin/setup", {
+      const response = await apiFetch("/api/admin/setup", {
         method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
         body: JSON.stringify({ setupAuthorizationToken, email, password, confirmPassword }),
       });
@@ -245,7 +247,7 @@ if (body) {
     if (!currentImages) return;
     currentImages.innerHTML = '<p class="admin-muted">Loading current images…</p>';
     try {
-      const response = await fetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, { credentials: "include", cache: "no-store" });
+      const response = await apiFetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, { credentials: "include", cache: "no-store" });
       if (!response.ok) throw new Error();
       renderProductImages(await response.json());
     } catch {
@@ -256,7 +258,7 @@ if (body) {
   async function refreshCleanupStatus() {
     if (!cleanupStatus) return;
     try {
-      const response = await fetch("/api/admin/image-cleanup", { credentials: "include", cache: "no-store" });
+      const response = await apiFetch("/api/admin/image-cleanup", { credentials: "include", cache: "no-store" });
       if (!response.ok) throw new Error();
       const status = await response.json();
       const uncertainAge = status.oldestUncertainUploadAt
@@ -279,7 +281,7 @@ if (body) {
     cleanupRetryButton.disabled = true;
     cleanupStatus.textContent = "Retrying pending cleanup…";
     try {
-      const response = await fetch("/api/admin/image-cleanup/retry", { method: "POST", credentials: "include" });
+      const response = await apiFetch("/api/admin/image-cleanup/retry", { method: "POST", credentials: "include" });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || "Cleanup retry could not run.");
       await refreshCleanupStatus();
@@ -328,11 +330,11 @@ if (body) {
   // Load only verified administrator data; never fall back to public sample catalogue data.
   async function loadDashboardData() {
     const [prodsRes, catsRes, statsRes, inquiriesRes, accountRes] = await Promise.all([
-      fetch("/api/admin/products", { credentials: "include", cache: "no-store" }),
-      fetch("/api/public/categories", { cache: "no-store" }),
-      fetch("/api/admin/stats", { credentials: "include", cache: "no-store" }),
-      fetch("/api/admin/inquiries?limit=100", { credentials: "include", cache: "no-store" }),
-      fetch("/api/admin/account", { credentials: "include", cache: "no-store" }),
+      apiFetch("/api/admin/products", { credentials: "include", cache: "no-store" }),
+      apiFetch("/api/public/categories", { cache: "no-store" }),
+      apiFetch("/api/admin/stats", { credentials: "include", cache: "no-store" }),
+      apiFetch("/api/admin/inquiries?limit=100", { credentials: "include", cache: "no-store" }),
+      apiFetch("/api/admin/account", { credentials: "include", cache: "no-store" }),
     ]);
     if (prodsRes.status === 401 || statsRes.status === 401 || inquiriesRes.status === 401 || accountRes.status === 401) {
       window.location.replace(`${import.meta.env.BASE_URL}admin/login.html`);
@@ -378,7 +380,7 @@ if (body) {
   // A dashboard is revealed only after the server confirms the session and protected data load.
   async function checkSession() {
     try {
-      const res = await fetch("/api/admin/session", { credentials: "include", cache: "no-store" });
+      const res = await apiFetch("/api/admin/session", { credentials: "include", cache: "no-store" });
       if (!res.ok) throw new Error("The authentication service is unavailable.");
       const data = await res.json();
       if (!data.authenticated) {
@@ -414,7 +416,7 @@ if (body) {
     if (button) button.disabled = true;
     if (status) { status.textContent = "Saving account change…"; status.style.color = "var(--color-primary, #0369a1)"; }
     try {
-      const response = await fetch(endpoint, {
+      const response = await apiFetch(endpoint, {
         method: endpoint.endsWith("/email") ? "PATCH" : "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
@@ -458,7 +460,7 @@ if (body) {
     if (button) button.disabled = true;
     if (recoveryKeyStatus) recoveryKeyStatus.textContent = "Verifying your password…";
     try {
-      const response = await fetch("/api/admin/account/recovery-key/view", {
+      const response = await apiFetch("/api/admin/account/recovery-key/view", {
         method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
         body: JSON.stringify({ currentPassword }),
       });
@@ -482,7 +484,7 @@ if (body) {
     if (button) button.disabled = true;
     if (recoveryKeyStatus) recoveryKeyStatus.textContent = "Creating a new recovery key…";
     try {
-      const response = await fetch("/api/admin/account/recovery-key/rotate", {
+      const response = await apiFetch("/api/admin/account/recovery-key/rotate", {
         method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
         body: JSON.stringify({ currentPassword }),
       });
@@ -521,7 +523,7 @@ if (body) {
   // Sign out button
   logoutBtn?.addEventListener("click", async () => {
     try {
-      await fetch("/api/admin/session", { method: "DELETE", credentials: "include" });
+      await apiFetch("/api/admin/session", { method: "DELETE", credentials: "include" });
     } finally {
       window.location.href = `${import.meta.env.BASE_URL}admin/login.html`;
     }
@@ -567,13 +569,13 @@ if (body) {
     if (!button || !productId) return;
     button.disabled = true;
     try {
-      const response = await fetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, {
+      const response = await apiFetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, {
         method: "DELETE", credentials: "include", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ assetUrl: button.dataset.removeProductImage }),
       });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || "Image could not be removed.");
-      renderProductImages(await (await fetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, { credentials: "include", cache: "no-store" })).json());
+      renderProductImages(await (await apiFetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, { credentials: "include", cache: "no-store" })).json());
       await loadDashboardData();
       if (result.cleanupPending) await refreshCleanupStatus();
     } catch (error) {
@@ -589,7 +591,7 @@ if (body) {
       confirmDeleteBtn.disabled = true;
       confirmDeleteBtn.textContent = "Deleting...";
 
-      const res = await fetch(`/api/admin/products/${encodeURIComponent(targetDeleteId)}`, {
+      const res = await apiFetch(`/api/admin/products/${encodeURIComponent(targetDeleteId)}`, {
         method: "DELETE",
         credentials: "include",
       });
@@ -665,7 +667,7 @@ if (body) {
 
       if (editingId) {
         // Update existing product
-        const patchRes = await fetch(`/api/admin/products/${encodeURIComponent(editingId)}`, {
+        const patchRes = await apiFetch(`/api/admin/products/${encodeURIComponent(editingId)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           credentials: "include",
@@ -685,7 +687,7 @@ if (body) {
         savedProduct = await patchRes.json();
       } else {
         // Create new product
-        const postRes = await fetch("/api/admin/products", {
+        const postRes = await apiFetch("/api/admin/products", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           credentials: "include",
@@ -714,7 +716,7 @@ if (body) {
           formData.append("photos", photoFiles[i]);
         }
 
-        const uploadRes = await fetch(`/api/admin/products/${encodeURIComponent(savedProduct.id)}/images${editingId ? "?replace=true" : ""}`, {
+        const uploadRes = await apiFetch(`/api/admin/products/${encodeURIComponent(savedProduct.id)}/images${editingId ? "?replace=true" : ""}`, {
           method: "POST",
           credentials: "include",
           body: formData,
@@ -813,7 +815,7 @@ if (emergencyRecoveryForm) {
   if (onGitHubPages) {
     if (status) status.textContent = "Emergency recovery is unavailable on GitHub Pages. No details have been submitted.";
   } else {
-    fetch("/api/admin/setup/status", { credentials: "include", cache: "no-store" }).then(async (response) => {
+    apiFetch("/api/admin/setup/status", { credentials: "include", cache: "no-store" }).then(async (response) => {
       if (!response.ok) throw new Error("Recovery service unavailable.");
       const setup = await response.json();
       if (!setup.setupComplete) {
@@ -840,7 +842,7 @@ if (emergencyRecoveryForm) {
     controls.forEach((control) => { control.disabled = true; });
     if (status) status.textContent = "Verifying recovery details and updating password…";
     try {
-      const response = await fetch("/api/admin/recovery-key/reset", {
+      const response = await apiFetch("/api/admin/recovery-key/reset", {
         method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
         body: JSON.stringify({ email, recoveryKey, password, confirmPassword }),
       });
@@ -879,7 +881,7 @@ if (recoveryForm) {
   if (onGitHubPages) {
     if (status) status.textContent = "Password recovery is unavailable on GitHub Pages. No email address was submitted.";
   } else {
-    fetch("/api/admin/session", { credentials: "include", cache: "no-store" }).then((response) => {
+    apiFetch("/api/admin/session", { credentials: "include", cache: "no-store" }).then((response) => {
       if (!response.ok) throw new Error("Recovery service unavailable.");
       recoveryControls.forEach((control) => { control.disabled = false; });
       if (status) status.textContent = "Enter the administrator email to request a one-time reset link.";
@@ -895,7 +897,7 @@ if (recoveryForm) {
     if (status) status.textContent = "Requesting recovery instructions…";
     if (button) button.disabled = true;
     try {
-      const response = await fetch("/api/admin/password-reset/request", {
+      const response = await apiFetch("/api/admin/password-reset/request", {
         method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
         body: JSON.stringify({ email }),
       });
@@ -923,7 +925,7 @@ if (resetForm) {
   if (onGitHubPages) {
     if (status) status.textContent = "Password reset is unavailable on GitHub Pages. No new password has been submitted.";
   } else {
-    fetch("/api/admin/session", { credentials: "include", cache: "no-store" }).then((response) => {
+    apiFetch("/api/admin/session", { credentials: "include", cache: "no-store" }).then((response) => {
       if (!response.ok) throw new Error("Reset service unavailable.");
       resetControls.forEach((control) => { control.disabled = false; });
     }).catch(() => {
@@ -941,7 +943,7 @@ if (resetForm) {
     if (status) status.textContent = "Updating password…";
     if (button) button.disabled = true;
     try {
-      const response = await fetch("/api/admin/password-reset/complete", {
+      const response = await apiFetch("/api/admin/password-reset/complete", {
         method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
         body: JSON.stringify({ token, password, confirmPassword }),
       });
