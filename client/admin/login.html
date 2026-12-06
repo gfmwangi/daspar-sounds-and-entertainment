@@ -6,21 +6,10 @@
     <link rel="icon" type="image/png" sizes="256x256" href="%BASE_URL%assets/logo/favicon.png">
     <link rel="icon" type="image/x-icon" href="%BASE_URL%assets/logo/favicon.ico">
     <meta name="robots" content="noindex,nofollow">
-    <meta name="description" content="Visual admin sign-in preview for DASPAR Sounds and Entertainment; secure authentication is not implemented.">
-    <title>Admin Sign-in Preview | DASPAR</title>
+    <meta name="description" content="Administrator sign-in for DASPAR Sounds and Entertainment.">
+    <title>Admin Sign-in | DASPAR Sounds &amp; Entertainment</title>
     <link rel="stylesheet" href="/src/styles.css">
     <script type="module" src="/src/admin.js"></script>
-    <meta property="og:type" content="website">
-    <meta property="og:site_name" content="Daspar Sounds and Entertainment">
-    <meta property="og:title" content="Admin Sign-in Preview | Daspar Sounds and Entertainment">
-    <meta property="og:description" content="DASPAR Sounds &amp; Entertainment supplies quality, affordable electronics and public address (PA) systems, with countrywide delivery across Kenya. Services include PA systems, sound engineering, installation and maintenance, CCTV installation, speaker repairs, electrical and electronics maintenance, and electrical engineering.">
-    <meta property="og:url" content="https://gfmwangi.github.io/daspar-sounds-and-entertainment/admin/login.html">
-    <meta property="og:image" content="https://gfmwangi.github.io/daspar-sounds-and-entertainment/assets/logo/logo-1.jpeg">
-    <meta property="og:image:alt" content="DASPAR Sounds &amp; Entertainment logo">
-    <meta name="twitter:card" content="summary_large_image">
-    <meta name="twitter:title" content="Admin Sign-in Preview | Daspar Sounds and Entertainment">
-    <meta name="twitter:description" content="DASPAR Sounds &amp; Entertainment supplies quality, affordable electronics and public address (PA) systems, with countrywide delivery across Kenya. Services include PA systems, sound engineering, installation and maintenance, CCTV installation, speaker repairs, electrical and electronics maintenance, and electrical engineering.">
-    <meta name="twitter:image" content="https://gfmwangi.github.io/daspar-sounds-and-entertainment/assets/logo/logo-1.jpeg">
   </head>
   <body class="admin-body">
     <main class="admin-login-layout">
@@ -39,64 +28,20 @@
       <section class="admin-login-panel" aria-labelledby="admin-login-title">
         <div class="admin-login-card">
           <a class="admin-back-link" href="%BASE_URL%">← Back to website</a>
-          <p class="eyebrow">PORTAL ACCESS</p>
-          <h2 id="admin-login-title">Administrator Sign-in</h2>
-          <p class="admin-muted">Sign in to manage product listings, availability status, and customer inquiries.</p>
-
-          <form id="admin-login-form" autocomplete="off" novalidate>
-            <div class="form-field">
-              <label for="admin-email">Email address</label>
-              <input id="admin-email" name="email" type="email" autocomplete="off" placeholder="name@daspar.co.ke" required aria-describedby="admin-login-message">
-            </div>
-            <div class="form-field">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <label for="admin-password">Password</label>
-                <button type="button" id="open-recover-btn" style="background:none;border:none;color:#0284c7;font-size:12px;font-weight:600;cursor:pointer;padding:0;">Forgot password?</button>
-              </div>
-              <input id="admin-password" name="password" type="password" autocomplete="off" placeholder="Enter your password" required aria-describedby="admin-login-message">
-            </div>
-            <button class="button button--primary button--full" type="submit">Sign in to Dashboard <span aria-hidden="true">→</span></button>
+          <p class="eyebrow">ADMINISTRATION</p>
+          <h2 id="admin-login-title">Admin sign-in</h2>
+          <p class="admin-muted">Sign in with the administrator account provided by the business owner.</p>
+          <p class="admin-runtime-note" id="admin-login-runtime-note" role="status" aria-live="polite">Checking sign-in service…</p>
+          <form id="admin-login-form" autocomplete="on" novalidate>
+            <div class="form-field"><label for="admin-email">Email address</label><input id="admin-email" name="email" type="email" autocomplete="username" required disabled placeholder="name@example.com" aria-describedby="admin-login-message"></div>
+            <div class="form-field"><label for="admin-password">Password</label><input id="admin-password" name="password" type="password" autocomplete="current-password" required disabled placeholder="Enter password" aria-describedby="admin-login-message"></div>
+            <button class="button button--primary button--full" type="submit" disabled>Sign in to Dashboard <span aria-hidden="true">→</span></button>
             <p class="form-status" id="admin-login-message" role="status" aria-live="polite"></p>
           </form>
-
-          <div id="first-time-setup-banner" hidden style="margin-top:1.5rem;padding:0.875rem;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;">
-            <p style="font-size:12px;color:#1e40af;margin:0 0 0.5rem 0;font-weight:600;">First time launching your website?</p>
-            <a href="%BASE_URL%admin/setup.html" class="button button--small button--primary" style="display:inline-block;text-align:center;width:100%;">Complete Owner Setup Wizard ↗</a>
-          </div>
+          <p class="admin-recovery-link"><a href="%BASE_URL%admin/forgot-password.html">Forgot password?</a></p>
+          <p class="admin-recovery-link" id="admin-setup-link-container" hidden><a href="%BASE_URL%admin/setup.html">Set up the administrator account</a></p>
         </div>
       </section>
     </main>
-
-    <!-- Emergency Recovery Dialog Modal -->
-    <dialog class="confirm-dialog" id="recovery-dialog" aria-labelledby="recovery-title" style="max-width:440px;text-align:left;">
-      <h2 id="recovery-title" style="font-size:1.25rem;margin-bottom:0.25rem;">Reset Administrator Password</h2>
-      <p style="font-size:13px;color:#64748b;margin-bottom:1rem;">Enter your administrator email and your secret Emergency Recovery Key to set a new password.</p>
-
-      <form id="recovery-form" novalidate>
-        <div class="form-field" style="margin-bottom:0.75rem;">
-          <label for="recover-email">Administrator email</label>
-          <input id="recover-email" name="email" type="email" placeholder="owner@daspar.co.ke" required>
-        </div>
-        <div class="form-field" style="margin-bottom:0.75rem;">
-          <label for="recover-key">Emergency Recovery Key</label>
-          <input id="recover-key" name="recoveryKey" type="text" placeholder="DASPAR-XXXX-XXXX" required style="font-family:monospace;letter-spacing:1px;text-transform:uppercase;">
-        </div>
-        <div class="form-field" style="margin-bottom:0.75rem;">
-          <label for="recover-new-password">New password</label>
-          <input id="recover-new-password" name="newPassword" type="password" placeholder="At least 8 characters" minlength="8" required>
-        </div>
-        <div class="form-field" style="margin-bottom:1rem;">
-          <label for="recover-confirm-password">Confirm new password</label>
-          <input id="recover-confirm-password" name="confirmPassword" type="password" placeholder="Re-enter new password" required>
-        </div>
-
-        <p class="form-status" id="recovery-status-msg" role="status" aria-live="polite" style="margin-bottom:0.75rem;"></p>
-
-        <div style="display:flex;gap:0.75rem;justify-content:flex-end;">
-          <button class="button button--outline" type="button" id="close-recover-btn">Cancel</button>
-          <button class="button button--primary" type="submit">Set New Password</button>
-        </div>
-      </form>
-    </dialog>
   </body>
 </html>

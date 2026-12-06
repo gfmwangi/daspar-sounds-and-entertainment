@@ -1,4 +1,4 @@
-import { PRODUCT_CATEGORIES, PRODUCTS } from "./data/products.js";
+import { apiFetch } from "./api.js";
 
 const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -11,25 +11,52 @@ const photoUrl = (file = "") => {
 };
 
 /* ---------------------------------------------------------
- * 1. Admin Sign-in, Setup Wizard & Recovery Handlers
+ * 1. Admin Sign-in Page Handler
  * --------------------------------------------------------- */
 const loginForm = document.querySelector("#admin-login-form");
 if (loginForm) {
   const status = document.querySelector("#admin-login-message");
-  const setupBanner = document.querySelector("#first-time-setup-banner");
-
-  // Check if first-time setup has been completed
-  fetch("/api/admin/setup/status")
-    .then((r) => r.json())
-    .then((data) => {
-      if (data && !data.setupCompleted && setupBanner) {
-        setupBanner.hidden = false;
+  const runtimeNote = document.querySelector("#admin-login-runtime-note");
+  const setupLink = document.querySelector("#admin-setup-link-container");
+  const onGitHubPages = window.location.hostname.toLowerCase().endsWith(".github.io");
+  let backendAvailable = false;
+  const loginControls = [...loginForm.querySelectorAll("input, button")];
+  loginControls.forEach((control) => { control.disabled = true; });
+  if (onGitHubPages) {
+    if (runtimeNote) {
+      runtimeNote.dataset.state = "unavailable";
+      runtimeNote.textContent = "Admin sign-in is unavailable on GitHub Pages because it only hosts static files. No credentials have been submitted.";
+    }
+  } else {
+    Promise.all([
+      apiFetch("/api/admin/session", { credentials: "include", cache: "no-store" }),
+      apiFetch("/api/admin/setup/status", { credentials: "include", cache: "no-store" }),
+    ]).then(async ([sessionResponse, setupResponse]) => {
+      if (!sessionResponse.ok || !setupResponse.ok) throw new Error("Sign-in service unavailable.");
+      const [session, setup] = await Promise.all([sessionResponse.json(), setupResponse.json()]);
+      backendAvailable = true;
+      if (session.authenticated) {
+        window.location.replace(`${import.meta.env.BASE_URL}admin/dashboard.html`);
+        return;
       }
-    })
-    .catch(() => {});
+      if (!setup.setupComplete) {
+        if (setupLink) setupLink.hidden = false;
+        if (runtimeNote) runtimeNote.textContent = "No administrator account exists yet. Complete the one-time owner setup before signing in.";
+        return;
+      }
+      loginControls.forEach((control) => { control.disabled = false; });
+      if (runtimeNote) runtimeNote.textContent = "Sign-in service connected. Enter the administrator credentials to continue.";
+    }).catch(() => {
+      if (runtimeNote) {
+        runtimeNote.dataset.state = "unavailable";
+        runtimeNote.textContent = "The sign-in service is not available. Credential fields remain disabled; no password has been submitted.";
+      }
+    });
+  }
 
   loginForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (onGitHubPages || !backendAvailable) return;
     const email = loginForm.elements.email?.value.trim();
     const password = loginForm.elements.password?.value;
 
@@ -47,7 +74,7 @@ if (loginForm) {
     }
 
     try {
-      const response = await fetch("/api/admin/session", {
+      const response = await apiFetch("/api/admin/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
@@ -58,13 +85,7 @@ if (loginForm) {
 
       if (response.ok && result.authenticated) {
         if (status) status.textContent = "Sign-in successful. Loading dashboard...";
-        localStorage.setItem("daspar_admin_active", "true");
-        sessionStorage.setItem("daspar_admin_active", "true");
-        if (result.user?.email) {
-          localStorage.setItem("daspar_admin_email", result.user.email);
-          sessionStorage.setItem("daspar_admin_email", result.user.email);
-        }
-        window.location.href = `${import.meta.env.BASE_URL}admin/dashboard.html`;
+        window.location.replace(`${import.meta.env.BASE_URL}admin/dashboard.html`);
       } else {
         if (status) {
           status.textContent = result.message || result.error || "Invalid email or password.";
@@ -73,203 +94,76 @@ if (loginForm) {
       }
     } catch {
       if (status) {
-        status.textContent = "Cannot connect to backend server. Ensure backend is running on port 5000.";
+        status.textContent = "Cannot reach the sign-in service. No sign-in was completed; please try again when the backend is available.";
         status.style.color = "#dc2626";
       }
     }
   });
 
-  // Emergency Recovery Dialog Handlers
-  const openRecoverBtn = document.querySelector("#open-recover-btn");
-  const closeRecoverBtn = document.querySelector("#close-recover-btn");
-  const recoveryDialog = document.querySelector("#recovery-dialog");
-  const recoveryForm = document.querySelector("#recovery-form");
-  const recoveryStatusMsg = document.querySelector("#recovery-status-msg");
-
-  openRecoverBtn?.addEventListener("click", () => {
-    recoveryForm?.reset();
-    if (recoveryStatusMsg) recoveryStatusMsg.textContent = "";
-    recoveryDialog?.showModal();
-  });
-
-  closeRecoverBtn?.addEventListener("click", () => {
-    recoveryDialog?.close();
-  });
-
-  recoveryDialog?.addEventListener("click", (e) => {
-    if (e.target === recoveryDialog) recoveryDialog.close();
-  });
-
-  recoveryForm?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const email = recoveryForm.elements.email?.value.trim();
-    const recoveryKey = recoveryForm.elements.recoveryKey?.value.trim().toUpperCase();
-    const newPassword = recoveryForm.elements.newPassword?.value;
-    const confirmPassword = recoveryForm.elements.confirmPassword?.value;
-
-    if (!email || !recoveryKey || !newPassword) {
-      if (recoveryStatusMsg) {
-        recoveryStatusMsg.textContent = "Please fill in all fields.";
-        recoveryStatusMsg.style.color = "#dc2626";
-      }
-      return;
-    }
-
-    if (newPassword.length < 8) {
-      if (recoveryStatusMsg) {
-        recoveryStatusMsg.textContent = "New password must be at least 8 characters.";
-        recoveryStatusMsg.style.color = "#dc2626";
-      }
-      return;
-    }
-
-    if (newPassword !== confirmPassword) {
-      if (recoveryStatusMsg) {
-        recoveryStatusMsg.textContent = "Passwords do not match.";
-        recoveryStatusMsg.style.color = "#dc2626";
-      }
-      return;
-    }
-
-    if (recoveryStatusMsg) {
-      recoveryStatusMsg.textContent = "Verifying recovery key and setting password...";
-      recoveryStatusMsg.style.color = "#0369a1";
-    }
-
-    try {
-      const res = await fetch("/api/admin/recover", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, recoveryKey, newPassword }),
-      });
-      const data = await res.json().catch(() => ({}));
-
-      if (res.ok && data.success) {
-        if (recoveryStatusMsg) {
-          recoveryStatusMsg.textContent = "Password updated! You can now sign in.";
-          recoveryStatusMsg.style.color = "#16a34a";
-        }
-        setTimeout(() => {
-          recoveryDialog?.close();
-          if (loginForm.elements.email) loginForm.elements.email.value = email;
-          if (loginForm.elements.password) loginForm.elements.password.focus();
-        }, 1200);
-      } else {
-        if (recoveryStatusMsg) {
-          recoveryStatusMsg.textContent = data.error || "Password reset failed.";
-          recoveryStatusMsg.style.color = "#dc2626";
-        }
-      }
-    } catch {
-      if (recoveryStatusMsg) {
-        recoveryStatusMsg.textContent = "Network error. Make sure the backend server is running.";
-        recoveryStatusMsg.style.color = "#dc2626";
-      }
-    }
-  });
 }
 
-// 1B. One-Time Setup Wizard Handler
+/* One-time first-administrator setup. Public registration stays unavailable after first use. */
 const setupForm = document.querySelector("#admin-setup-form");
 if (setupForm) {
-  const status = document.querySelector("#setup-message");
-  const formContainer = document.querySelector("#setup-form-container");
-  const successCard = document.querySelector("#setup-success-card");
-  const displayKey = document.querySelector("#display-recovery-key");
-  const copyBtn = document.querySelector("#copy-recovery-key-btn");
+  const note = document.querySelector("#admin-setup-runtime-note");
+  const status = document.querySelector("#admin-setup-message");
+  const tokenInput = setupForm.elements.setupAuthorizationToken;
+  const controls = [...setupForm.querySelectorAll("input, button")];
+  const onGitHubPages = window.location.hostname.toLowerCase().endsWith(".github.io");
+  controls.forEach((control) => { control.disabled = true; });
 
-  // Check if setup was already completed
-  fetch("/api/admin/setup/status")
-    .then((r) => r.json())
-    .then((data) => {
-      if (data && data.setupCompleted) {
-        if (status) {
-          status.textContent = "Setup has already been completed. Redirecting to login...";
-          status.style.color = "#dc2626";
-        }
-        setTimeout(() => {
-          window.location.href = `${import.meta.env.BASE_URL}admin/login.html`;
-        }, 1500);
+  if (onGitHubPages) {
+    if (note) { note.dataset.state = "unavailable"; note.textContent = "One-time setup is unavailable on GitHub Pages because it only hosts static files. No credentials have been submitted."; }
+  } else {
+    apiFetch("/api/admin/setup/status", { credentials: "include", cache: "no-store" }).then(async (response) => {
+      if (!response.ok) throw new Error("The setup service is unavailable.");
+      const setup = await response.json();
+      if (setup.setupComplete) {
+        window.location.replace(`${import.meta.env.BASE_URL}admin/login.html`);
+        return;
       }
-    })
-    .catch(() => {});
+      controls.forEach((control) => { control.disabled = false; });
+      if (note) note.textContent = "Enter the private authorization token to continue with first-time setup.";
+    }).catch(() => {
+      if (note) { note.dataset.state = "unavailable"; note.textContent = "The setup service is unavailable. Credential fields remain disabled; no details were submitted."; }
+    });
+  }
 
-  setupForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const name = setupForm.elements.name?.value.trim();
-    const email = setupForm.elements.email?.value.trim();
-    const password = setupForm.elements.password?.value;
-    const confirmPassword = setupForm.elements.confirmPassword?.value;
-
-    if (!email || !password) {
-      if (status) {
-        status.textContent = "Email address and password are required.";
-        status.style.color = "#dc2626";
-      }
-      return;
-    }
-
-    if (password.length < 8) {
-      if (status) {
-        status.textContent = "Password must be at least 8 characters long.";
-        status.style.color = "#dc2626";
-      }
-      return;
-    }
-
-    if (password !== confirmPassword) {
-      if (status) {
-        status.textContent = "Passwords do not match.";
-        status.style.color = "#dc2626";
-      }
-      return;
-    }
-
-    if (status) {
-      status.textContent = "Completing setup and initializing administrator credentials...";
-      status.style.color = "#0369a1";
-    }
-
+  setupForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (onGitHubPages || controls.some((control) => control.disabled)) return;
+    const setupAuthorizationToken = String(tokenInput?.value || "").trim();
+    if (tokenInput) tokenInput.value = "";
+    const email = String(setupForm.elements.email.value || "").trim();
+    const password = String(setupForm.elements.password.value || "");
+    const confirmPassword = String(setupForm.elements.confirmPassword.value || "");
+    if (!setupAuthorizationToken) { if (status) status.textContent = "Enter the setup authorization token provided to the business owner."; return; }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { if (status) status.textContent = "Enter a valid administrator email address."; return; }
+    if (password.length < 12 || password.length > 128) { if (status) status.textContent = "Use a password between 12 and 128 characters."; return; }
+    if (password !== confirmPassword) { if (status) status.textContent = "The passwords do not match."; return; }
+    controls.forEach((control) => { control.disabled = true; });
+    if (status) status.textContent = "Creating the first administrator account…";
     try {
-      const res = await fetch("/api/admin/setup", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({ name, email, password }),
+      const response = await apiFetch("/api/admin/setup", {
+        method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
+        body: JSON.stringify({ setupAuthorizationToken, email, password, confirmPassword }),
       });
-      const data = await res.json().catch(() => ({}));
-
-      if (res.ok && data.success) {
-        localStorage.setItem("daspar_admin_active", "true");
-        sessionStorage.setItem("daspar_admin_active", "true");
-        if (data.user?.email) {
-          localStorage.setItem("daspar_admin_email", data.user.email);
-          sessionStorage.setItem("daspar_admin_email", data.user.email);
-        }
-        if (displayKey) displayKey.textContent = data.recoveryKey;
-        if (formContainer) formContainer.hidden = true;
-        if (successCard) successCard.hidden = false;
-      } else {
-        if (status) {
-          status.textContent = data.error || "Setup failed. Please try again.";
-          status.style.color = "#dc2626";
-        }
+      const result = await response.json().catch(() => ({}));
+      if (response.status === 409 && result.setupComplete === true) {
+        window.location.replace(`${import.meta.env.BASE_URL}admin/login.html`);
+        return;
       }
-    } catch {
-      if (status) {
-        status.textContent = "Cannot connect to backend server. Make sure port 5000 is running.";
-        status.style.color = "#dc2626";
-      }
+      if (!response.ok) throw new Error(result.error || "First-time setup could not be completed.");
+      setupForm.reset();
+      setupForm.hidden = true;
+      if (note) note.textContent = `${result.message || "Administrator account created."} Redirecting to sign-in…`;
+      setTimeout(() => window.location.replace(`${import.meta.env.BASE_URL}admin/login.html`), 1500);
+    } catch (error) {
+      if (status) status.textContent = error.message || "Setup failed. No account change was confirmed.";
+      controls.forEach((control) => { control.disabled = false; });
     }
   });
 
-  copyBtn?.addEventListener("click", () => {
-    if (displayKey?.textContent) {
-      navigator.clipboard.writeText(displayKey.textContent);
-      copyBtn.textContent = "Copied!";
-      setTimeout(() => { copyBtn.textContent = "Copy"; }, 2000);
-    }
-  });
 }
 
 
@@ -278,13 +172,14 @@ if (setupForm) {
  * --------------------------------------------------------- */
 const body = document.querySelector("#admin-products-body");
 if (body) {
-  let liveProducts = [...PRODUCTS];
-  let liveCategories = [...PRODUCT_CATEGORIES];
+  let liveProducts = [];
+  let liveCategories = [];
+  let liveInquiries = [];
   let targetDeleteId = null;
 
   const search = document.querySelector("#admin-search");
   const empty = document.querySelector("#admin-empty");
-  const statusBanner = document.querySelector("#admin-prototype-banner");
+  const authStatus = document.querySelector("#admin-auth-status");
   const userNameEl = document.querySelector("#admin-user-name");
   const userAvatarEl = document.querySelector("#admin-user-avatar");
   const logoutBtn = document.querySelector("#admin-logout-button");
@@ -294,25 +189,111 @@ if (body) {
   const deleteDialog = document.querySelector("#delete-dialog");
   const confirmDeleteBtn = document.querySelector("#confirm-delete-button");
   const deleteDialogText = document.querySelector("#delete-dialog-text");
+  const inquiriesBody = document.querySelector("#admin-inquiries-body");
+  const inquiriesEmpty = document.querySelector("#admin-inquiries-empty");
+  const currentEmailInput = document.querySelector("#admin-current-email");
+  const emailForm = document.querySelector("#admin-email-form");
+  const passwordForm = document.querySelector("#admin-password-form");
+  const emailStatus = document.querySelector("#admin-email-status");
+  const passwordStatus = document.querySelector("#admin-password-status");
+  const recoveryKeyValue = document.querySelector("#admin-recovery-key-value");
+  const recoveryKeyStatus = document.querySelector("#admin-recovery-key-status");
+  const recoveryKeyViewForm = document.querySelector("#admin-recovery-key-view-form");
+  const recoveryKeyRotateForm = document.querySelector("#admin-recovery-key-rotate-form");
+  const recoveryKeyCopyButton = document.querySelector("[data-copy-dashboard-key]");
+  const recoveryKeyHideButton = document.querySelector("[data-hide-dashboard-key]");
+  const currentImages = document.querySelector("#current-product-images");
+  const cleanupStatus = document.querySelector("#image-cleanup-status");
+  const cleanupList = document.querySelector("#image-cleanup-list");
+  const cleanupRetryButton = document.querySelector("#retry-image-cleanup");
+  const photoInput = document.querySelector("#product-photo");
+  const selectedPhotoStatus = document.querySelector("#selected-photo-status");
 
   // Populate category select dropdown
   const categorySelect = document.querySelector("#product-category");
+  function showRecoveryKey(key) {
+    if (recoveryKeyValue) recoveryKeyValue.textContent = key;
+    if (recoveryKeyCopyButton) recoveryKeyCopyButton.disabled = false;
+    if (recoveryKeyHideButton) recoveryKeyHideButton.disabled = false;
+  }
+
+  function hideRecoveryKey() {
+    if (recoveryKeyValue) recoveryKeyValue.textContent = "Verify your current password below to view the recovery key.";
+    if (recoveryKeyCopyButton) recoveryKeyCopyButton.disabled = true;
+    if (recoveryKeyHideButton) recoveryKeyHideButton.disabled = true;
+  }
+
   function updateCategoryDropdown(cats) {
     if (!categorySelect) return;
     categorySelect.innerHTML = '<option value="">Choose a category</option>' +
       cats.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.label)}</option>`).join("");
   }
   updateCategoryDropdown(liveCategories);
+  photoInput?.addEventListener("change", () => {
+    const names = [...(photoInput.files || [])].map((file) => file.name);
+    if (selectedPhotoStatus) selectedPhotoStatus.textContent = names.length ? `New photos selected: ${names.join(", ")}` : "No new photos selected.";
+  });
 
-  function updateMetrics(products) {
-    const uniquePhotos = new Set(products.flatMap((item) => item.images || []));
-    const statProducts = document.querySelector("[data-stat-products]");
-    const statStock = document.querySelector("[data-stat-stock]");
-    const statPhotos = document.querySelector("[data-stat-photos]");
-    if (statProducts) statProducts.textContent = String(products.length);
-    if (statStock) statStock.textContent = String(products.filter((item) => item.availability === "in_stock").length);
-    if (statPhotos) statPhotos.textContent = String(uniquePhotos.size);
+  function renderProductImages(images) {
+    if (!currentImages) return;
+    currentImages.innerHTML = images.length ? images.map((image) => `
+      <article class="admin-product-image">
+        <img src="${escapeHtml(photoUrl(image.assetUrl))}" alt="Product image${image.primary ? ", primary image" : ""}" loading="lazy">
+        <div><strong>${image.primary ? "Primary image" : "Product image"}</strong><button class="icon-action icon-action--danger" type="button" data-remove-product-image="${escapeHtml(image.assetUrl)}">Remove image</button></div>
+      </article>`).join("") : '<p class="admin-muted">No current images. The first new image selected will become the primary image.</p>';
   }
+
+  async function loadProductImages(productId) {
+    if (!currentImages) return;
+    currentImages.innerHTML = '<p class="admin-muted">Loading current images…</p>';
+    try {
+      const response = await apiFetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, { credentials: "include", cache: "no-store" });
+      if (!response.ok) throw new Error();
+      renderProductImages(await response.json());
+    } catch {
+      currentImages.innerHTML = '<p class="admin-muted">Current images could not be loaded. Existing images will remain unless replacement photos upload successfully.</p>';
+    }
+  }
+
+  async function refreshCleanupStatus() {
+    if (!cleanupStatus) return;
+    try {
+      const response = await apiFetch("/api/admin/image-cleanup", { credentials: "include", cache: "no-store" });
+      if (!response.ok) throw new Error();
+      const status = await response.json();
+      const uncertainAge = status.oldestUncertainUploadAt
+        ? `; oldest uncertain upload since ${new Date(status.oldestUncertainUploadAt).toLocaleString()}`
+        : "";
+      cleanupStatus.textContent = status.count
+        ? `${status.queuedCount || 0} image(s) queued; ${status.uncertainUploads || 0} uncertain upload(s) awaiting cleanup${uncertainAge}; ${status.expiredReservations || 0} expired upload reservation(s) awaiting recovery; ${status.eligibleCount || 0} item(s) eligible now. ${status.activeReservations || 0} upload reservation(s) active.`
+        : (status.activeReservations ? `${status.activeReservations} upload reservation(s) active. No images are queued for deletion.` : "No images are waiting for cleanup.");
+      cleanupList.hidden = !status.pending?.length;
+      cleanupList.innerHTML = (status.pending || []).map((item) => `<li>${escapeHtml(item.providerPublicId)} — ${item.cleanupReason === "uncertain_upload" ? "uncertain upload" : "deletion"}; ${Number(item.attempts) || 0} attempt(s)${item.uncertainSince ? `; uncertain since ${escapeHtml(new Date(item.uncertainSince).toLocaleString())}` : ""}${item.cleanupInProgress ? "; cleanup in progress" : ""}${item.lastAttemptAt ? `; last tried ${escapeHtml(new Date(item.lastAttemptAt).toLocaleString())}` : ""}${item.retryAfter ? `; next automatic retry ${escapeHtml(new Date(item.retryAfter).toLocaleString())}` : ""}</li>`).join("");
+      cleanupRetryButton.disabled = !(status.count || status.activeReservations) || !status.configured;
+      if (status.count && !status.eligibleCount && status.nextEligibleAt) cleanupStatus.textContent += ` Next eligible cleanup: ${new Date(status.nextEligibleAt).toLocaleString()}.`;
+      if (status.count && !status.configured) cleanupStatus.textContent += " Configure Cloudinary to retry.";
+    } catch {
+      cleanupStatus.textContent = "Image cleanup status is temporarily unavailable.";
+    }
+  }
+  refreshCleanupStatus();
+  cleanupRetryButton?.addEventListener("click", async () => {
+    cleanupRetryButton.disabled = true;
+    cleanupStatus.textContent = "Retrying pending cleanup…";
+    try {
+      const response = await apiFetch("/api/admin/image-cleanup/retry", { method: "POST", credentials: "include" });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || "Cleanup retry could not run.");
+      await refreshCleanupStatus();
+      if (result.skipped) cleanupStatus.textContent = result.message;
+      else if (result.attempted === 0) cleanupStatus.textContent = result.message;
+      else cleanupStatus.textContent += ` ${result.attempted} attempted; ${result.completedCount} completed; ${result.failedCount} failed; ${result.deferredCount || 0} uncertain upload(s) scheduled for retry; ${result.skippedReferenced + result.skippedReserved} skipped safely.`;
+    } catch (error) {
+      cleanupStatus.textContent = error.message || "Cleanup retry could not run.";
+      cleanupRetryButton.disabled = false;
+    }
+  });
+
 
   function renderRows() {
     const query = (search?.value || "").trim().toLocaleLowerCase();
@@ -335,80 +316,206 @@ if (body) {
     if (empty) empty.hidden = records.length > 0;
   }
 
-  // Load live data from the backend
+  function renderInquiries() {
+    if (!inquiriesBody) return;
+    inquiriesBody.innerHTML = liveInquiries.map((item) => {
+      const date = item.createdAt ? new Date(item.createdAt).toLocaleString() : "Date unavailable";
+      const message = String(item.message || "");
+      const safeEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(item.email || "")) ? item.email : "";
+      return `<tr><td>${escapeHtml(date)}</td><td><strong>${escapeHtml(item.name)}</strong><br><a href="mailto:${escapeHtml(safeEmail)}">${escapeHtml(safeEmail)}</a></td><td><strong>${escapeHtml(item.subject)}</strong><p class="admin-inquiry-message">${escapeHtml(message)}</p></td><td><a class="icon-action" href="mailto:${escapeHtml(safeEmail)}?subject=${encodeURIComponent(`Re: ${item.subject || "Website inquiry"}`)}">Reply by email</a></td></tr>`;
+    }).join("");
+    if (inquiriesEmpty) inquiriesEmpty.hidden = liveInquiries.length > 0;
+  }
+
+  // Load only verified administrator data; never fall back to public sample catalogue data.
   async function loadDashboardData() {
-    try {
-      const [prodsRes, catsRes, statsRes] = await Promise.all([
-        fetch("/api/admin/products", { credentials: "include" }),
-        fetch("/api/public/categories"),
-        fetch("/api/admin/stats", { credentials: "include" }),
-      ]);
+    const [prodsRes, catsRes, statsRes, inquiriesRes, accountRes] = await Promise.all([
+      apiFetch("/api/admin/products", { credentials: "include", cache: "no-store" }),
+      apiFetch("/api/public/categories", { cache: "no-store" }),
+      apiFetch("/api/admin/stats", { credentials: "include", cache: "no-store" }),
+      apiFetch("/api/admin/inquiries?limit=100", { credentials: "include", cache: "no-store" }),
+      apiFetch("/api/admin/account", { credentials: "include", cache: "no-store" }),
+    ]);
+    if (prodsRes.status === 401 || statsRes.status === 401 || inquiriesRes.status === 401 || accountRes.status === 401) {
+      window.location.replace(`${import.meta.env.BASE_URL}admin/login.html`);
+      throw new Error("Your administrator session has expired. Please sign in again.");
+    }
+    if (!prodsRes.ok || !catsRes.ok || !statsRes.ok || !inquiriesRes.ok || !accountRes.ok) throw new Error("Protected dashboard data could not be loaded.");
+    const [products, categories, stats, inquiries, account] = await Promise.all([prodsRes.json(), catsRes.json(), statsRes.json(), inquiriesRes.json(), accountRes.json()]);
+    if (!Array.isArray(products) || !Array.isArray(categories) || !Array.isArray(inquiries) || !stats || !Number.isFinite(Number(stats.totalProducts)) || !account || typeof account.email !== "string") {
+      throw new Error("The dashboard returned invalid data. Please contact support.");
+    }
+    liveProducts = products;
+    liveCategories = categories;
+    liveInquiries = inquiries;
+    if (currentEmailInput) currentEmailInput.value = account.email;
+    hideRecoveryKey();
+    updateCategoryDropdown(liveCategories);
+    const statProducts = document.querySelector("[data-stat-products]");
+    const statStock = document.querySelector("[data-stat-stock]");
+    const statPhotos = document.querySelector("[data-stat-photos]");
+    if (statProducts) statProducts.textContent = String(stats.totalProducts);
+    if (statStock) statStock.textContent = String(stats.inStock);
+    if (statPhotos) statPhotos.textContent = String(stats.totalPhotos);
+    renderRows();
+    renderInquiries();
+    refreshCleanupStatus();
+  }
 
-      if (prodsRes.ok) {
-        liveProducts = await prodsRes.json();
+  function showUnavailable(message) {
+    document.body.classList.remove("admin-session-verified");
+    if (authStatus) {
+      authStatus.dataset.state = "unavailable";
+      authStatus.textContent = message;
+      authStatus.hidden = false;
+      if (!authStatus.querySelector("a")) {
+        const link = document.createElement("a");
+        link.href = `${import.meta.env.BASE_URL}admin/login.html`;
+        link.textContent = " Return to sign-in";
+        authStatus.append(link);
       }
-      if (catsRes.ok) {
-        liveCategories = await catsRes.json();
-        updateCategoryDropdown(liveCategories);
-      }
-      if (statsRes.ok) {
-        const stats = await statsRes.json();
-        const statProducts = document.querySelector("[data-stat-products]");
-        const statStock = document.querySelector("[data-stat-stock]");
-        const statPhotos = document.querySelector("[data-stat-photos]");
-        if (statProducts) statProducts.textContent = String(stats.totalProducts);
-        if (statStock) statStock.textContent = String(stats.inStock);
-        if (statPhotos) statPhotos.textContent = String(stats.totalPhotos);
-      } else {
-        updateMetrics(liveProducts);
-      }
-
-      renderRows();
-    } catch {
-      updateMetrics(liveProducts);
-      renderRows();
     }
   }
 
-  // Check administrator session on page load
+  // A dashboard is revealed only after the server confirms the session and protected data load.
   async function checkSession() {
     try {
-      const res = await fetch("/api/admin/session", { credentials: "include" });
-      const data = await res.json().catch(() => ({}));
-
-      if (data.authenticated) {
-        localStorage.setItem("daspar_admin_active", "true");
-        sessionStorage.setItem("daspar_admin_active", "true");
-        if (data.user?.email) {
-          localStorage.setItem("daspar_admin_email", data.user.email);
-          sessionStorage.setItem("daspar_admin_email", data.user.email);
-        }
-        if (userNameEl) userNameEl.textContent = data.user?.email || "Administrator";
-        if (userAvatarEl) userAvatarEl.textContent = (data.user?.email?.[0] || "A").toUpperCase();
-        if (statusBanner) {
-          statusBanner.className = "admin-prototype-banner";
-          statusBanner.style.background = "#0284c7";
-          statusBanner.style.color = "#ffffff";
-          statusBanner.style.borderColor = "#0369a1";
-          statusBanner.innerHTML = `<strong>Connected to Live Backend.</strong> Authenticated as <code>${escapeHtml(data.user?.email)}</code>. Changes persist directly to the database.`;
-        }
-        await loadDashboardData();
-      } else {
-        localStorage.removeItem("daspar_admin_active");
-        localStorage.removeItem("daspar_admin_email");
-        sessionStorage.removeItem("daspar_admin_active");
-        sessionStorage.removeItem("daspar_admin_email");
-        // Not authenticated; redirect to login
-        window.location.href = `${import.meta.env.BASE_URL}admin/login.html`;
+      const res = await apiFetch("/api/admin/session", { credentials: "include", cache: "no-store" });
+      if (!res.ok) throw new Error("The authentication service is unavailable.");
+      const data = await res.json();
+      if (!data.authenticated) {
+        window.location.replace(`${import.meta.env.BASE_URL}admin/login.html`);
+        return;
       }
-    } catch {
-      // Backend not running; leave visual preview intact
-      renderRows();
-      updateMetrics(liveProducts);
+      if (userNameEl) userNameEl.textContent = data.user?.email || "Administrator";
+      if (userAvatarEl) userAvatarEl.textContent = (data.user?.email?.[0] || "A").toUpperCase();
+      await loadDashboardData();
+      document.body.classList.add("admin-session-verified");
+      if (authStatus) authStatus.hidden = true;
+    } catch (error) {
+      showUnavailable(error.message || "The backend could not verify administrator access. Dashboard data remains hidden.");
     }
   }
 
   checkSession();
+
+  document.querySelector("[data-refresh-inquiries]")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await loadDashboardData();
+    } catch (error) {
+      showUnavailable(error.message || "Customer inquiries could not be refreshed.");
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  async function submitAccountChange(form, endpoint, status, payload) {
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.disabled = true;
+    if (status) { status.textContent = "Saving account change…"; status.style.color = "var(--color-primary, #0369a1)"; }
+    try {
+      const response = await apiFetch(endpoint, {
+        method: endpoint.endsWith("/email") ? "PATCH" : "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(payload),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || "The account change could not be saved.");
+      if (status) { status.textContent = `${result.message || "Account updated."} Redirecting to sign-in…`; status.style.color = "#15803d"; }
+      form.reset();
+      if (selectedPhotoStatus) selectedPhotoStatus.textContent = "No new photos selected.";
+      window.setTimeout(() => window.location.replace(`${import.meta.env.BASE_URL}admin/login.html`), 900);
+    } catch (error) {
+      if (status) { status.textContent = error.message || "The account change could not be saved."; status.style.color = "#dc2626"; }
+      if (button) button.disabled = false;
+    }
+  }
+
+  emailForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const email = String(emailForm.elements.email.value || "").trim();
+    const currentPassword = String(emailForm.elements.currentPassword.value || "");
+    if (!email || !currentPassword) { if (emailStatus) emailStatus.textContent = "Enter a new email address and your current password."; return; }
+    submitAccountChange(emailForm, "/api/admin/account/email", emailStatus, { email, currentPassword });
+  });
+
+  passwordForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const currentPassword = String(passwordForm.elements.currentPassword.value || "");
+    const password = String(passwordForm.elements.password.value || "");
+    const confirmPassword = String(passwordForm.elements.confirmPassword.value || "");
+    if (!currentPassword || password.length < 12 || password.length > 128) { if (passwordStatus) passwordStatus.textContent = "Enter your current password and a new password between 12 and 128 characters."; return; }
+    if (password !== confirmPassword) { if (passwordStatus) passwordStatus.textContent = "The new passwords do not match."; return; }
+    submitAccountChange(passwordForm, "/api/admin/account/password", passwordStatus, { currentPassword, password, confirmPassword });
+  });
+
+  recoveryKeyViewForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const currentPassword = String(recoveryKeyViewForm.elements.currentPassword.value || "");
+    const button = recoveryKeyViewForm.querySelector('button[type="submit"]');
+    if (!currentPassword) { if (recoveryKeyStatus) recoveryKeyStatus.textContent = "Enter your current password to view the key."; return; }
+    if (button) button.disabled = true;
+    if (recoveryKeyStatus) recoveryKeyStatus.textContent = "Verifying your password…";
+    try {
+      const response = await apiFetch("/api/admin/account/recovery-key/view", {
+        method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
+        body: JSON.stringify({ currentPassword }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || typeof result.recoveryKey !== "string") throw new Error(result.error || "Recovery key verification failed.");
+      showRecoveryKey(result.recoveryKey);
+      recoveryKeyViewForm.reset();
+      if (recoveryKeyStatus) { recoveryKeyStatus.textContent = result.message || "Password verified. Keep the recovery key private."; recoveryKeyStatus.style.color = "#15803d"; }
+    } catch (error) {
+      if (recoveryKeyStatus) { recoveryKeyStatus.textContent = error.message || "Recovery key verification failed."; recoveryKeyStatus.style.color = "#dc2626"; }
+    } finally {
+      if (button) button.disabled = false;
+    }
+  });
+
+  recoveryKeyRotateForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const currentPassword = String(recoveryKeyRotateForm.elements.currentPassword.value || "");
+    const button = recoveryKeyRotateForm.querySelector('button[type="submit"]');
+    if (!currentPassword) { if (recoveryKeyStatus) recoveryKeyStatus.textContent = "Enter your current password to create or rotate the key."; return; }
+    if (button) button.disabled = true;
+    if (recoveryKeyStatus) recoveryKeyStatus.textContent = "Creating a new recovery key…";
+    try {
+      const response = await apiFetch("/api/admin/account/recovery-key/rotate", {
+        method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
+        body: JSON.stringify({ currentPassword }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || "Recovery key rotation failed.");
+      showRecoveryKey(result.recoveryKey);
+      recoveryKeyRotateForm.reset();
+      recoveryKeyViewForm?.reset();
+      if (recoveryKeyStatus) { recoveryKeyStatus.textContent = result.message || "Recovery key rotated. Store the new key privately."; recoveryKeyStatus.style.color = "#15803d"; }
+    } catch (error) {
+      if (recoveryKeyStatus) { recoveryKeyStatus.textContent = error.message || "Recovery key rotation failed."; recoveryKeyStatus.style.color = "#dc2626"; }
+    } finally {
+      if (button) button.disabled = false;
+    }
+  });
+
+  recoveryKeyCopyButton?.addEventListener("click", async () => {
+    const key = recoveryKeyValue?.textContent || "";
+    try {
+      if (!key.startsWith("DASPAR-")) throw new Error("Create a recovery key first by verifying your current password.");
+      await navigator.clipboard.writeText(key);
+      if (recoveryKeyStatus) { recoveryKeyStatus.textContent = "Recovery key copied. Keep it private."; recoveryKeyStatus.style.color = "#15803d"; }
+    } catch (error) {
+      if (recoveryKeyStatus) { recoveryKeyStatus.textContent = error.message || "Clipboard access failed. Select and copy the key manually."; recoveryKeyStatus.style.color = "#a16207"; }
+    }
+  });
+
+  recoveryKeyHideButton?.addEventListener("click", () => {
+    hideRecoveryKey();
+    if (recoveryKeyStatus) recoveryKeyStatus.textContent = "Recovery key hidden.";
+  });
 
   // Search filter
   search?.addEventListener("input", renderRows);
@@ -416,12 +523,8 @@ if (body) {
   // Sign out button
   logoutBtn?.addEventListener("click", async () => {
     try {
-      await fetch("/api/admin/session", { method: "DELETE", credentials: "include" });
+      await apiFetch("/api/admin/session", { method: "DELETE", credentials: "include" });
     } finally {
-      localStorage.removeItem("daspar_admin_active");
-      localStorage.removeItem("daspar_admin_email");
-      sessionStorage.removeItem("daspar_admin_active");
-      sessionStorage.removeItem("daspar_admin_email");
       window.location.href = `${import.meta.env.BASE_URL}admin/login.html`;
     }
   });
@@ -444,6 +547,7 @@ if (body) {
         .map((spec) => `${spec.label}: ${spec.value}`)
         .join("\n");
       document.querySelector("#product-availability").value = item.availability;
+      loadProductImages(item.id);
       if (formStatus) formStatus.textContent = "";
       return;
     }
@@ -459,6 +563,27 @@ if (body) {
     }
   });
 
+  currentImages?.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-remove-product-image]");
+    const productId = editingIdInput?.value.trim();
+    if (!button || !productId) return;
+    button.disabled = true;
+    try {
+      const response = await apiFetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, {
+        method: "DELETE", credentials: "include", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ assetUrl: button.dataset.removeProductImage }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || "Image could not be removed.");
+      renderProductImages(await (await apiFetch(`/api/admin/products/${encodeURIComponent(productId)}/images`, { credentials: "include", cache: "no-store" })).json());
+      await loadDashboardData();
+      if (result.cleanupPending) await refreshCleanupStatus();
+    } catch (error) {
+      button.disabled = false;
+      if (formStatus) { formStatus.textContent = error.message || "Image could not be removed."; formStatus.style.color = "#dc2626"; }
+    }
+  });
+
   // Confirm delete handler
   confirmDeleteBtn?.addEventListener("click", async () => {
     if (!targetDeleteId) return;
@@ -466,16 +591,24 @@ if (body) {
       confirmDeleteBtn.disabled = true;
       confirmDeleteBtn.textContent = "Deleting...";
 
-      const res = await fetch(`/api/admin/products/${encodeURIComponent(targetDeleteId)}`, {
+      const res = await apiFetch(`/api/admin/products/${encodeURIComponent(targetDeleteId)}`, {
         method: "DELETE",
         credentials: "include",
       });
 
       if (res.ok) {
+        const deletionResult = await res.json().catch(() => ({}));
         liveProducts = liveProducts.filter((p) => p.id !== targetDeleteId);
         targetDeleteId = null;
         deleteDialog?.close();
-        await loadDashboardData();
+        if (deletionResult.imageCleanupPending) {
+          alert("The product was deleted, but one or more stored images remain queued for cleanup. The system will retry automatically.");
+        }
+        try {
+          await loadDashboardData();
+        } catch {
+          alert("The product was deleted, but the dashboard could not refresh. Reload the page to synchronize the latest data.");
+        }
       } else {
         const err = await res.json().catch(() => ({}));
         alert(err.error || "Failed to delete product.");
@@ -530,10 +663,11 @@ if (body) {
 
     try {
       let savedProduct = null;
+      let photoUploadFailed = false;
 
       if (editingId) {
         // Update existing product
-        const patchRes = await fetch(`/api/admin/products/${encodeURIComponent(editingId)}`, {
+        const patchRes = await apiFetch(`/api/admin/products/${encodeURIComponent(editingId)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           credentials: "include",
@@ -553,7 +687,7 @@ if (body) {
         savedProduct = await patchRes.json();
       } else {
         // Create new product
-        const postRes = await fetch("/api/admin/products", {
+        const postRes = await apiFetch("/api/admin/products", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           credentials: "include",
@@ -582,30 +716,41 @@ if (body) {
           formData.append("photos", photoFiles[i]);
         }
 
-        const uploadRes = await fetch(`/api/admin/products/${encodeURIComponent(savedProduct.id)}/images`, {
+        const uploadRes = await apiFetch(`/api/admin/products/${encodeURIComponent(savedProduct.id)}/images${editingId ? "?replace=true" : ""}`, {
           method: "POST",
           credentials: "include",
           body: formData,
         });
 
         if (!uploadRes.ok) {
-          console.warn("Image upload warning:", await uploadRes.json().catch(() => ({})));
+          photoUploadFailed = true;
+          await uploadRes.json().catch(() => ({}));
         }
       }
 
       if (formStatus) {
-        formStatus.textContent = "Product saved successfully!";
-        formStatus.style.color = "#15803d";
+        formStatus.textContent = photoUploadFailed
+          ? "Product details were saved, but photo upload failed. Check the image-storage setup and try the photos again."
+          : "Product saved successfully.";
+        formStatus.style.color = photoUploadFailed ? "#a16207" : "#15803d";
       }
 
       form.reset();
+      renderProductImages([]);
       if (editingIdInput) editingIdInput.value = "";
       document.querySelector("#add-title").textContent = "Add a product";
 
-      await loadDashboardData();
-      setTimeout(() => {
-        showView("overview");
-      }, 700);
+      try {
+        await loadDashboardData();
+        setTimeout(() => showView("overview"), 700);
+      } catch {
+        if (formStatus) {
+          formStatus.textContent = photoUploadFailed
+            ? "Product details were saved, but the photo upload or dashboard refresh needs attention. Reload the page before retrying."
+            : "Product was saved successfully, but the dashboard could not refresh. Reload the page to verify it before retrying.";
+          formStatus.style.color = "#a16207";
+        }
+      }
     } catch (error) {
       if (formStatus) {
         formStatus.textContent = error.message || "Failed to save product.";
@@ -613,113 +758,6 @@ if (body) {
       }
     }
   });
-
-  // 2B. Account Settings Handler
-  const dashboardRecoveryKeyEl = document.querySelector("#dashboard-recovery-key");
-  const dashboardCopyKeyBtn = document.querySelector("#dashboard-copy-key-btn");
-  const accountEmailInput = document.querySelector("#account-email");
-  const accountForm = document.querySelector("#admin-account-form");
-  const accountFormStatus = document.querySelector("#account-form-status");
-
-  async function loadAccountProfile() {
-    try {
-      const res = await fetch("/api/admin/account", { credentials: "include" });
-      if (res.ok) {
-        const profile = await res.json();
-        if (dashboardRecoveryKeyEl) {
-          dashboardRecoveryKeyEl.textContent = profile.recoveryKey || "No key registered";
-        }
-        if (accountEmailInput) {
-          accountEmailInput.value = profile.email || "";
-        }
-      }
-    } catch {
-      // offline
-    }
-  }
-
-  dashboardCopyKeyBtn?.addEventListener("click", () => {
-    if (dashboardRecoveryKeyEl?.textContent) {
-      navigator.clipboard.writeText(dashboardRecoveryKeyEl.textContent);
-      dashboardCopyKeyBtn.textContent = "Copied!";
-      setTimeout(() => { dashboardCopyKeyBtn.textContent = "Copy Key"; }, 2000);
-    }
-  });
-
-  accountForm?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const newEmail = accountForm.elements.newEmail?.value.trim();
-    const currentPassword = accountForm.elements.currentPassword?.value;
-    const newPassword = accountForm.elements.newPassword?.value;
-    const confirmPassword = accountForm.elements.confirmPassword?.value;
-
-    if (!currentPassword) {
-      if (accountFormStatus) {
-        accountFormStatus.textContent = "Current password is required to save changes.";
-        accountFormStatus.style.color = "#dc2626";
-      }
-      return;
-    }
-
-    if (newPassword) {
-      if (newPassword.length < 8) {
-        if (accountFormStatus) {
-          accountFormStatus.textContent = "New password must be at least 8 characters long.";
-          accountFormStatus.style.color = "#dc2626";
-        }
-        return;
-      }
-      if (newPassword !== confirmPassword) {
-        if (accountFormStatus) {
-          accountFormStatus.textContent = "New passwords do not match.";
-          accountFormStatus.style.color = "#dc2626";
-        }
-        return;
-      }
-    }
-
-    if (accountFormStatus) {
-      accountFormStatus.textContent = "Saving account updates...";
-      accountFormStatus.style.color = "#0369a1";
-    }
-
-    try {
-      const res = await fetch("/api/admin/account", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({ currentPassword, newEmail, newPassword }),
-      });
-      const data = await res.json().catch(() => ({}));
-
-      if (res.ok && data.success) {
-        if (accountFormStatus) {
-          accountFormStatus.textContent = "Account settings updated successfully!";
-          accountFormStatus.style.color = "#15803d";
-        }
-        accountForm.elements.currentPassword.value = "";
-        if (accountForm.elements.newPassword) accountForm.elements.newPassword.value = "";
-        if (accountForm.elements.confirmPassword) accountForm.elements.confirmPassword.value = "";
-        if (userNameEl && data.user?.email) {
-          userNameEl.textContent = data.user.email;
-        }
-        await loadAccountProfile();
-      } else {
-        if (accountFormStatus) {
-          accountFormStatus.textContent = data.error || "Failed to update account.";
-          accountFormStatus.style.color = "#dc2626";
-        }
-      }
-    } catch {
-      if (accountFormStatus) {
-        accountFormStatus.textContent = "Network error. Make sure server is running.";
-        accountFormStatus.style.color = "#dc2626";
-      }
-    }
-  });
-
-  // Call profile loader when session is confirmed
-  loadAccountProfile();
 }
 
 /* ---------------------------------------------------------
@@ -733,12 +771,10 @@ function showView(name, navName = name) {
   });
   document.querySelectorAll("[data-admin-nav]").forEach((link) => link.classList.toggle("is-active", link.dataset.adminNav === navName));
   if (name === "overview" || name === "products") window.location.hash = "overview";
+  if (name === "inquiries") window.location.hash = "inquiries";
+  if (name === "account") window.location.hash = "account";
   if (name === "add") window.location.hash = "add-product";
-  if (name === "account") {
-    window.location.hash = "account";
-  }
 }
-
 
 document.querySelectorAll("[data-admin-nav]").forEach((link) => {
   link.addEventListener("click", (event) => {
@@ -755,6 +791,7 @@ document.querySelectorAll("[data-open-add]").forEach((button) => button.addEvent
   form?.reset();
   const editingIdInput = document.querySelector("#editing-product-id");
   if (editingIdInput) editingIdInput.value = "";
+  document.querySelector("#current-product-images")?.replaceChildren();
   const title = document.querySelector("#add-title");
   if (title) title.textContent = "Add a product";
   const status = document.querySelector("#admin-form-status");
@@ -765,3 +802,159 @@ document.querySelectorAll("[data-open-add]").forEach((button) => button.addEvent
 document.querySelectorAll("[data-back-overview]").forEach((button) => button.addEventListener("click", () => showView("overview")));
 document.querySelector("[data-close-delete]")?.addEventListener("click", () => document.querySelector("#delete-dialog")?.close());
 document.querySelector("#delete-dialog")?.addEventListener("click", (event) => { if (event.target === event.currentTarget) event.currentTarget.close(); });
+
+/* Emergency recovery-key reset, email-reset request, and one-time email reset forms. */
+const emergencyRecoveryForm = document.querySelector("#admin-emergency-recovery-form");
+if (emergencyRecoveryForm) {
+  const status = document.querySelector("#admin-emergency-recovery-message");
+  const controls = [...emergencyRecoveryForm.querySelectorAll("input, button")];
+  const keyCard = document.querySelector("#replacement-recovery-key-card");
+  const keyValue = document.querySelector("#replacement-recovery-key");
+  const onGitHubPages = window.location.hostname.toLowerCase().endsWith(".github.io");
+  controls.forEach((control) => { control.disabled = true; });
+  if (onGitHubPages) {
+    if (status) status.textContent = "Emergency recovery is unavailable on GitHub Pages. No details have been submitted.";
+  } else {
+    apiFetch("/api/admin/setup/status", { credentials: "include", cache: "no-store" }).then(async (response) => {
+      if (!response.ok) throw new Error("Recovery service unavailable.");
+      const setup = await response.json();
+      if (!setup.setupComplete) {
+        if (status) status.textContent = "No administrator has been set up yet. Complete first-time setup from the sign-in page.";
+        return;
+      }
+      controls.forEach((control) => { control.disabled = false; });
+      if (status) status.textContent = "Enter the owner email, saved recovery key, and a new password.";
+    }).catch(() => {
+      if (status) status.textContent = "The recovery service is unavailable. No email, key, or password has been submitted.";
+    });
+  }
+
+  emergencyRecoveryForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (onGitHubPages || controls.some((control) => control.disabled)) return;
+    const email = String(emergencyRecoveryForm.elements.email.value || "").trim();
+    const recoveryKey = String(emergencyRecoveryForm.elements.recoveryKey.value || "").trim();
+    const password = String(emergencyRecoveryForm.elements.password.value || "");
+    const confirmPassword = String(emergencyRecoveryForm.elements.confirmPassword.value || "");
+    if (!email || !recoveryKey) { if (status) status.textContent = "Enter the administrator email and emergency recovery key."; return; }
+    if (password.length < 12 || password.length > 128) { if (status) status.textContent = "Use a password between 12 and 128 characters."; return; }
+    if (password !== confirmPassword) { if (status) status.textContent = "The new passwords do not match."; return; }
+    controls.forEach((control) => { control.disabled = true; });
+    if (status) status.textContent = "Verifying recovery details and updating password…";
+    try {
+      const response = await apiFetch("/api/admin/recovery-key/reset", {
+        method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
+        body: JSON.stringify({ email, recoveryKey, password, confirmPassword }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || "Emergency recovery failed. No password change was confirmed.");
+      if (keyValue) keyValue.textContent = result.recoveryKey || "Sign in and retrieve the replacement key in Account Settings.";
+      emergencyRecoveryForm.hidden = true;
+      if (keyCard) keyCard.hidden = false;
+      if (status) status.textContent = result.message || "Password updated and prior sessions signed out.";
+    } catch (error) {
+      if (status) status.textContent = error.message || "Emergency recovery failed. No password change was confirmed.";
+      controls.forEach((control) => { control.disabled = false; });
+    }
+  });
+
+  document.querySelector("[data-copy-replacement-key]")?.addEventListener("click", async () => {
+    const key = keyValue?.textContent || "";
+    const copyStatus = document.querySelector("#replacement-key-copy-status");
+    try {
+      if (!key.startsWith("DASPAR-")) throw new Error("Sign in and retrieve the key from Account Settings.");
+      await navigator.clipboard.writeText(key);
+      if (copyStatus) copyStatus.textContent = "Replacement key copied. Keep it private.";
+    } catch (error) {
+      if (copyStatus) copyStatus.textContent = error.message || "Clipboard access failed. Select and copy the key manually.";
+    }
+  });
+}
+
+const recoveryForm = document.querySelector("#admin-password-reset-request");
+if (recoveryForm) {
+  const status = document.querySelector("#admin-recovery-message");
+  const button = recoveryForm.querySelector("button[type=submit]");
+  const onGitHubPages = window.location.hostname.toLowerCase().endsWith(".github.io");
+  const recoveryControls = [...recoveryForm.querySelectorAll("input, button")];
+  recoveryControls.forEach((control) => { control.disabled = true; });
+  if (onGitHubPages) {
+    if (status) status.textContent = "Password recovery is unavailable on GitHub Pages. No email address was submitted.";
+  } else {
+    apiFetch("/api/admin/session", { credentials: "include", cache: "no-store" }).then((response) => {
+      if (!response.ok) throw new Error("Recovery service unavailable.");
+      recoveryControls.forEach((control) => { control.disabled = false; });
+      if (status) status.textContent = "Enter the administrator email to request a one-time reset link.";
+    }).catch(() => {
+      if (status) status.textContent = "The recovery service is not available. No email address was submitted.";
+    });
+  }
+  recoveryForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (onGitHubPages || recoveryControls.some((control) => control.disabled)) return;
+    const email = String(recoveryForm.elements.email.value || "").trim();
+    if (!email) { if (status) status.textContent = "Enter the administrator email address."; return; }
+    if (status) status.textContent = "Requesting recovery instructions…";
+    if (button) button.disabled = true;
+    try {
+      const response = await apiFetch("/api/admin/password-reset/request", {
+        method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
+        body: JSON.stringify({ email }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || "Password recovery is unavailable. No password was changed.");
+      if (status) status.textContent = result.message || "If this address belongs to the administrator, check its inbox for a one-time link.";
+      recoveryForm.reset();
+    } catch (error) {
+      if (status) status.textContent = error.message || "Password recovery failed. No password was changed.";
+    } finally {
+      if (button) button.disabled = false;
+    }
+  });
+}
+
+const resetForm = document.querySelector("#admin-password-reset-form");
+if (resetForm) {
+  const status = document.querySelector("#admin-reset-message");
+  const button = resetForm.querySelector("button[type=submit]");
+  const onGitHubPages = window.location.hostname.toLowerCase().endsWith(".github.io");
+  const resetControls = [...resetForm.querySelectorAll("input, button")];
+  resetControls.forEach((control) => { control.disabled = true; });
+  const token = new URLSearchParams(window.location.search).get("token") || "";
+  if (!token && status) status.textContent = "This reset link is missing its one-time token. Request a new link.";
+  if (onGitHubPages) {
+    if (status) status.textContent = "Password reset is unavailable on GitHub Pages. No new password has been submitted.";
+  } else {
+    apiFetch("/api/admin/session", { credentials: "include", cache: "no-store" }).then((response) => {
+      if (!response.ok) throw new Error("Reset service unavailable.");
+      resetControls.forEach((control) => { control.disabled = false; });
+    }).catch(() => {
+      if (status) status.textContent = "The password-reset service is unavailable. No new password has been submitted.";
+    });
+  }
+  resetForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (onGitHubPages || resetControls.some((control) => control.disabled)) return;
+    const password = String(resetForm.elements.password.value || "");
+    const confirmPassword = String(resetForm.elements.confirmPassword.value || "");
+    if (!token) { if (status) status.textContent = "This reset link is invalid. Request a new link."; return; }
+    if (password.length < 12 || password.length > 128) { if (status) status.textContent = "Use a password between 12 and 128 characters."; return; }
+    if (password !== confirmPassword) { if (status) status.textContent = "The passwords do not match."; return; }
+    if (status) status.textContent = "Updating password…";
+    if (button) button.disabled = true;
+    try {
+      const response = await apiFetch("/api/admin/password-reset/complete", {
+        method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
+        body: JSON.stringify({ token, password, confirmPassword }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || "Password reset failed.");
+      if (status) status.textContent = result.message || "Password updated. Sign in using your new password.";
+      resetForm.reset();
+    } catch (error) {
+      if (status) status.textContent = error.message || "Password reset failed. Request a new link if this one has expired.";
+    } finally {
+      if (button) button.disabled = false;
+    }
+  });
+}

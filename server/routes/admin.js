@@ -1,424 +1,559 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
 import express from "express";
+import { v2 as cloudinary } from "cloudinary";
+import { Resend } from "resend";
+import { fileTypeFromFile } from "file-type";
 import { db } from "../db/database.js";
 import { config } from "../config.js";
 import { verifyPassword } from "../services/authService.js";
-import { requireAdmin } from "../middleware/auth.js";
-import { loginLimiter } from "../middleware/rateLimiter.js";
+import { requireAdmin, requireTrustedOrigin, COOKIE_NAME, sessionCookieOptions, clearSessionCookie } from "../security/session.js";
+import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter } from "../middleware/rateLimiter.js";
 import { uploadProductImages } from "../middleware/upload.js";
+import { isSetupAuthorizationValid } from "../security/setupAuthorization.js";
+import { retryPendingCloudinaryDeletions } from "../services/cloudinaryCleanup.js";
 
 const router = express.Router();
+const allowedImageTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
 
-const COOKIE_NAME = "daspar_session";
-const COOKIE_OPTIONS = {
-  httpOnly: true,
-  sameSite: "lax",
-  secure: config.isProduction,
-  maxAge: 24 * 60 * 60 * 1000, // 24 hours
-  path: "/",
-};
+function validEmail(value) {
+  return typeof value === "string" && value.trim().length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+}
 
-/**
- * GET /api/admin/setup/status
- * Check if the one-time administrator setup has already been completed.
- */
-router.get("/setup/status", (req, res) => {
-  res.json({
-    setupCompleted: db.isSetupCompleted(),
+router.get("/setup/status", async (_req, res) => {
+  try {
+    return res.json(await db.getSetupStatus());
+  } catch {
+    return res.status(503).json({ error: "Administrator setup status is temporarily unavailable." });
+  }
+});
+
+router.post("/setup", requireTrustedOrigin, setupLimiter, async (req, res) => {
+  let setupStatus;
+  try {
+    setupStatus = await db.getSetupStatus();
+  } catch {
+    return res.status(503).json({ error: "Administrator setup is temporarily unavailable." });
+  }
+  if (setupStatus.setupComplete) {
+    return res.status(409).json({ setupComplete: true, error: "Administrator setup is already complete. Sign in instead." });
+  }
+
+  const { setupAuthorizationToken, email, password, confirmPassword } = req.body || {};
+  if (!isSetupAuthorizationValid({
+    submittedToken: setupAuthorizationToken,
+    configuredToken: config.adminSetupToken,
+    expiresAt: config.adminSetupTokenExpiresAt,
+  })) {
+    return res.status(403).json({ error: "The setup authorization is invalid or expired." });
+  }
+  if (!validEmail(email) || typeof password !== "string" || password.length < 12 || password.length > 128 || password !== confirmPassword) {
+    return res.status(400).json({ error: "Enter a valid email and matching passwords between 12 and 128 characters." });
+  }
+  try {
+    const admin = await db.createInitialAdmin({ email, password });
+    await writeAuditSafely({ adminId: admin.id, adminEmail: admin.email, action: "ADMIN_INITIAL_SETUP", details: "First administrator account created" });
+    return res.status(201).json({
+      setupComplete: true,
+      user: { email: admin.email, role: admin.role },
+      message: "Administrator account created. You can view and save the emergency recovery key in Account Settings after signing in.",
+    });
+  } catch (error) {
+    if (error.message?.includes("permanently locked") || error.message?.includes("already exists")) {
+      return res.status(409).json({ setupComplete: true, error: "Administrator setup is already complete. Sign in instead." });
+    }
+    return res.status(503).json({ error: "Administrator setup could not be completed. No account was created; please try again." });
+  }
+});
+
+function validateProduct(input, { partial = false } = {}) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "Product information is invalid.";
+  if (!partial || input.name !== undefined) {
+    if (typeof input.name !== "string" || !input.name.trim() || input.name.trim().length > 120) return "Product name must contain 1 to 120 characters.";
+  }
+  if (!partial || input.categoryId !== undefined) {
+    if (typeof input.categoryId !== "string" || !input.categoryId.trim() || input.categoryId.length > 80) return "Choose a valid product category.";
+  }
+  if (input.description !== undefined && (typeof input.description !== "string" || input.description.length > 10_000)) return "Description must be 10,000 characters or fewer.";
+  if (input.specifications !== undefined) {
+    if (!Array.isArray(input.specifications) || input.specifications.length > 50) return "Provide no more than 50 product specifications.";
+    for (const spec of input.specifications) {
+      if (!spec || typeof spec.label !== "string" || typeof spec.value !== "string" || spec.label.length > 120 || spec.value.length > 500) {
+        return "Each specification needs a label and a value within the allowed length.";
+      }
+    }
+  } else if (!partial) {
+    input.specifications = [];
+  }
+  if (input.availability !== undefined && !["in_stock", "out_of_stock", "pending"].includes(input.availability)) return "Choose a valid availability status.";
+  if (input.images !== undefined && (!Array.isArray(input.images) || input.images.length > 100 || input.images.some((item) => typeof item !== "string" || item.length > 2048))) {
+    return "Product image references are invalid.";
+  }
+  return null;
+}
+
+function getCloudinary() {
+  if (!config.cloudinaryUrl) return null;
+  let url;
+  try {
+    url = new URL(config.cloudinaryUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "cloudinary:" || !url.hostname || !url.username || !url.password) return null;
+  cloudinary.config({
+    cloud_name: url.hostname,
+    api_key: decodeURIComponent(url.username),
+    api_secret: decodeURIComponent(url.password),
+    secure: true,
+    timeout: 120_000,
   });
-});
+  return cloudinary;
+}
 
-/**
- * POST /api/admin/setup
- * Complete first-time personalized administrator setup.
- * Locks permanently once invoked.
- */
-router.post("/setup", loginLimiter, async (req, res) => {
+async function writeAuditSafely(event) {
   try {
-    const { email, password, name } = req.body || {};
-
-    if (db.isSetupCompleted()) {
-      return res.status(403).json({
-        error: "Setup has already been completed. Please sign in with your administrator account.",
-      });
-    }
-
-    const result = await db.completeSetup({ email, password, name });
-    const session = await db.createSession(result.email);
-    res.cookie(COOKIE_NAME, session.token, COOKIE_OPTIONS);
-
-    res.json({
-      success: true,
-      message: "Setup completed successfully.",
-      user: { email: result.email, name: result.name },
-      recoveryKey: result.recoveryKey,
-      token: session.token,
-    });
+    await db.logAudit(event);
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    console.error(`[audit:${event.action}] record could not be written (${error.name || "Error"})`);
   }
-});
+}
 
-/**
- * POST /api/admin/recover
- * Self-service password reset using the Emergency Recovery Key.
- */
-router.post("/recover", loginLimiter, async (req, res) => {
+export async function runCloudinaryCleanup({ bypassBackoff = false } = {}) {
+  const client = getCloudinary();
+  if (!client) return { unavailable: true };
+  return db.withCloudinaryCleanupLock(async () => retryPendingCloudinaryDeletions(db, client, { limit: 100, bypassBackoff }));
+}
+
+async function removeCloudinaryUploads(client, uploads, reservations) {
+  const publicIds = [...new Set(uploads.map((item) => item.public_id).filter((id) => typeof id === "string" && id.length > 0))];
+  let queuePersisted = true;
   try {
-    const { email, recoveryKey, newPassword } = req.body || {};
-
-    if (!email || !recoveryKey || !newPassword) {
-      return res.status(400).json({
-        error: "Email, Emergency Recovery Key, and new password are all required.",
-      });
-    }
-
-    const result = await db.resetPasswordWithRecoveryKey({
-      email,
-      recoveryKey,
-      newPassword,
-    });
-
-    res.json({
-      success: true,
-      message: "Password reset successfully. Please sign in with your new password.",
-      newRecoveryKey: result.newRecoveryKey,
-    });
+    await db.failCloudinaryImageUploadReservations(reservations, { uncertainUpload: true });
+    if (publicIds.length) await db.queueCloudinaryImageDeletions(publicIds, { uncertainUpload: true });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    queuePersisted = false;
+    console.error(`[image-cleanup] uncertain upload recovery could not be persisted; provider deletion was skipped (${error?.name || "Error"})`);
   }
-});
+  if (!queuePersisted) return { attempted: 0, completedCount: 0, failedCount: publicIds.length || reservations.length, pendingCount: await db.countPendingCloudinaryImageDeletions().catch(() => null), queuePersistenceFailed: true };
+  if (!publicIds.length && !reservations.length) return { attempted: 0, completedCount: 0, failedCount: 0, pendingCount: await db.countPendingCloudinaryImageDeletions() };
+  try {
+    const result = await db.withCloudinaryCleanupLock(() => retryPendingCloudinaryDeletions(db, client, { prioritize: [...new Set([...publicIds, ...reservations.map((item) => item.providerPublicId)])] }));
+    if (result.skipped) return { ...result, attempted: 0, completedCount: 0, failedCount: publicIds.length || reservations.length, pendingCount: await db.countPendingCloudinaryImageDeletions() };
+    return result;
+  } catch {
+    return { attempted: 0, completedCount: 0, failedCount: publicIds.length || reservations.length, pendingCount: await db.countPendingCloudinaryImageDeletions().catch(() => null) };
+  }
+}
 
-/**
- * POST /api/admin/session
- * Authenticate administrator credentials and create a secure session.
- */
-router.post("/session", loginLimiter, async (req, res) => {
+router.post("/session", requireTrustedOrigin, loginLimiter, async (req, res) => {
   try {
     const { email, password } = req.body || {};
-
-    if (!email || !password) {
-      return res.status(400).json({ error: "Email address and password are required." });
-    }
-
-    const admin = db.getAdminByEmail(email);
-    if (!admin) {
+    if (!validEmail(email) || typeof password !== "string" || password.length > 128) {
       return res.status(401).json({ error: "Invalid email address or password." });
     }
-
-    const isMatch = verifyPassword(password, admin.salt, admin.passwordHash);
-    if (!isMatch) {
+    const admin = await db.getAdminByEmail(email);
+    if (!admin || !verifyPassword(password, admin.salt, admin.passwordHash)) {
       return res.status(401).json({ error: "Invalid email address or password." });
     }
-
-    const session = await db.createSession(admin.email);
-    res.cookie(COOKIE_NAME, session.token, COOKIE_OPTIONS);
-
-    await db.logAudit({
-      adminEmail: admin.email,
-      action: "ADMIN_LOGIN",
-      details: "Successful administrator login",
-    });
-
-    res.json({
-      authenticated: true,
-      user: { email: admin.email, role: admin.role },
-      token: session.token,
-    });
-  } catch (error) {
-    res.status(500).json({ error: "Authentication failed", details: error.message });
+    const session = await db.createSession(admin.id);
+    res.cookie(COOKIE_NAME, session.token, sessionCookieOptions());
+    await writeAuditSafely({ adminId: admin.id, adminEmail: admin.email, action: "ADMIN_LOGIN", details: "Successful administrator sign-in" });
+    return res.json({ authenticated: true, user: { email: admin.email, role: admin.role } });
+  } catch {
+    return res.status(503).json({ error: "Sign-in is temporarily unavailable. Please try again shortly." });
   }
 });
 
-/**
- * GET /api/admin/session
- * Return the current authenticated administrator and session status.
- */
-router.get("/session", (req, res) => {
-  const token = req.cookies?.[COOKIE_NAME] || req.headers.authorization?.replace(/^Bearer\s+/i, "");
-
-  if (!token) {
-    return res.json({ authenticated: false });
-  }
-
-  const session = db.getSession(token);
-  if (!session) {
-    res.clearCookie(COOKIE_NAME, COOKIE_OPTIONS);
-    return res.json({ authenticated: false });
-  }
-
-  res.json({
-    authenticated: true,
-    user: { email: session.adminEmail },
-  });
-});
-
-/**
- * DELETE /api/admin/session
- * Sign out and invalidate the current session.
- */
-router.delete("/session", async (req, res) => {
+router.get("/session", async (req, res) => {
+  const token = req.cookies?.[COOKIE_NAME];
+  if (!token) return res.json({ authenticated: false });
   try {
-    const token = req.cookies?.[COOKIE_NAME] || req.headers.authorization?.replace(/^Bearer\s+/i, "");
-    if (token) {
-      await db.deleteSession(token);
+    const session = await db.getSession(token);
+    if (!session) {
+      clearSessionCookie(res);
+      return res.json({ authenticated: false });
     }
-    res.clearCookie(COOKIE_NAME, COOKIE_OPTIONS);
-    res.json({ success: true, message: "Signed out successfully." });
-  } catch (error) {
-    res.status(500).json({ error: "Failed to sign out", details: error.message });
+    return res.json({ authenticated: true, user: { email: session.adminEmail, role: session.role } });
+  } catch {
+    return res.status(503).json({ error: "Session status is temporarily unavailable." });
   }
 });
 
-/**
- * GET /api/admin/stats
- * Return live catalogue metrics for the dashboard.
- */
-router.get("/stats", requireAdmin, (req, res) => {
+router.delete("/session", requireTrustedOrigin, async (req, res) => {
   try {
-    const stats = db.getStats();
-    res.json(stats);
-  } catch (error) {
-    res.status(500).json({ error: "Failed to retrieve statistics", details: error.message });
+    const token = req.cookies?.[COOKIE_NAME];
+    if (token) await db.deleteSession(token);
+    clearSessionCookie(res);
+    return res.json({ success: true, message: "Signed out." });
+  } catch {
+    clearSessionCookie(res);
+    return res.status(503).json({ error: "Sign-out could not be confirmed. Please close this browser session." });
   }
 });
 
-/**
- * GET /api/admin/products
- * Fetch products list for the administrator dashboard.
- */
-router.get("/products", requireAdmin, (req, res) => {
+router.post("/password-reset/request", requireTrustedOrigin, recoveryLimiter, async (req, res) => {
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  if (!validEmail(email)) return res.status(400).json({ error: "Enter a valid email address." });
+  if (!config.resendApiKey || !config.emailFrom || !config.publicOrigin) {
+    return res.status(503).json({ error: "Password recovery is not enabled yet. No reset email was sent and no password was changed." });
+  }
+
+  const token = crypto.randomBytes(32).toString("base64url");
   try {
-    const { category, q } = req.query;
-    const products = db.getProducts({ category, q });
-    res.json(products);
-  } catch (error) {
-    res.status(500).json({ error: "Failed to retrieve products", details: error.message });
-  }
-});
-
-/**
- * POST /api/admin/products
- * Create a new product in the persistent catalogue.
- */
-router.post("/products", requireAdmin, async (req, res) => {
-  try {
-    const { name, categoryId, description, specifications, images, availability } = req.body || {};
-
-    if (!name || typeof name !== "string" || !name.trim()) {
-      return res.status(400).json({ error: "Product name is required." });
-    }
-
-    if (!categoryId || typeof categoryId !== "string" || !categoryId.trim()) {
-      return res.status(400).json({ error: "Product category is required." });
-    }
-
-    const newProduct = await db.createProduct({
-      name,
-      categoryId,
-      description,
-      specifications,
-      images,
-      availability,
-    });
-
-    await db.logAudit({
-      adminEmail: req.adminEmail,
-      action: "CREATE_PRODUCT",
-      productId: newProduct.id,
-      details: `Created product: "${newProduct.name}" in category "${newProduct.categoryLabel}"`,
-    });
-
-    res.status(201).json(newProduct);
-  } catch (error) {
-    res.status(400).json({ error: "Failed to create product", details: error.message });
-  }
-});
-
-/**
- * PATCH /api/admin/products/:id
- * Update an existing product's details or availability.
- */
-router.patch("/products/:id", requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const updates = req.body || {};
-
-    const updated = await db.updateProduct(id, updates);
-    if (!updated) {
-      return res.status(404).json({ error: "Product not found" });
-    }
-
-    await db.logAudit({
-      adminEmail: req.adminEmail,
-      action: "UPDATE_PRODUCT",
-      productId: id,
-      details: `Updated product: "${updated.name}"`,
-    });
-
-    res.json(updated);
-  } catch (error) {
-    res.status(400).json({ error: "Failed to update product", details: error.message });
-  }
-});
-
-/**
- * DELETE /api/admin/products/:id
- * Delete a product from the persistent catalogue.
- */
-router.delete("/products/:id", requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const product = db.getProductById(id);
-    if (!product) {
-      return res.status(404).json({ error: "Product not found" });
-    }
-
-    const success = await db.deleteProduct(id);
-    if (!success) {
-      return res.status(500).json({ error: "Failed to delete product." });
-    }
-
-    await db.logAudit({
-      adminEmail: req.adminEmail,
-      action: "DELETE_PRODUCT",
-      productId: id,
-      details: `Deleted product: "${product.name}"`,
-    });
-
-    res.json({ success: true, deletedId: id, name: product.name });
-  } catch (error) {
-    res.status(500).json({ error: "Failed to delete product", details: error.message });
-  }
-});
-
-/**
- * POST /api/admin/products/:id/images
- * Upload images and attach them to a product record.
- */
-router.post(
-  "/products/:id/images",
-  requireAdmin,
-  (req, res, next) => {
-    uploadProductImages.array("photos", 10)(req, res, (err) => {
-      if (err) {
-        return res.status(400).json({ error: "Upload error", details: err.message });
-      }
-      next();
-    });
-  },
-  async (req, res) => {
-    try {
-      const { id } = req.params;
-      const product = db.getProductById(id);
-      if (!product) {
-        return res.status(404).json({ error: "Product not found" });
-      }
-
-      const files = req.files || [];
-      if (files.length === 0) {
-        return res.status(400).json({ error: "No image files were uploaded." });
-      }
-
-      const newFilenames = files.map((f) => f.filename);
-      for (const fname of newFilenames) {
-        await db.addProductImage(id, fname);
-      }
-
-      const updated = db.getProductById(id);
-
-      await db.logAudit({
-        adminEmail: req.adminEmail,
-        action: "UPLOAD_IMAGES",
-        productId: id,
-        details: `Uploaded ${files.length} image(s): ${newFilenames.join(", ")}`,
+    const admin = await db.createPasswordResetToken(email, token, 30);
+    if (admin) {
+      const resetUrl = new URL("/admin/reset-password.html", config.publicOrigin);
+      resetUrl.searchParams.set("token", token);
+      const resend = new Resend(config.resendApiKey);
+      const { error } = await resend.emails.send({
+        from: config.emailFrom,
+        to: [admin.email],
+        subject: "Reset your DASPAR administrator password",
+        text: `A password reset was requested for the DASPAR administrator account. Use this one-time link within 30 minutes: ${resetUrl.toString()}\n\nIf you did not request this reset, ignore this message. Your password has not changed.`,
       });
-
-      res.json({
-        success: true,
-        product: updated,
-        uploadedImages: newFilenames,
-      });
-    } catch (error) {
-      res.status(500).json({ error: "Failed to process image upload", details: error.message });
+      if (error) {
+        await db.deletePasswordResetToken(token).catch(() => {});
+        return res.status(503).json({ error: "The recovery email could not be sent. No password was changed; contact the business owner." });
+      }
     }
-  }
-);
-
-/**
- * GET /api/admin/inquiries
- * Retrieve received customer contact submissions.
- */
-router.get("/inquiries", requireAdmin, (req, res) => {
-  try {
-    const inquiries = db.getContactInquiries();
-    res.json(inquiries);
-  } catch (error) {
-    res.status(500).json({ error: "Failed to retrieve inquiries", details: error.message });
+    return res.status(202).json({ message: "If that address belongs to the administrator and the email provider accepts the request, reset instructions may be delivered. Inbox delivery is not confirmed. The password changes only after the one-time link is used." });
+  } catch {
+    await db.deletePasswordResetToken(token).catch(() => {});
+    return res.status(503).json({ error: "Password recovery is temporarily unavailable. No password was changed." });
   }
 });
 
-/**
- * GET /api/admin/audit-logs
- * Retrieve system audit history for compliance and inspection.
- */
-router.get("/audit-logs", requireAdmin, (req, res) => {
+router.post("/password-reset/complete", requireTrustedOrigin, recoveryLimiter, async (req, res) => {
+  const { token, password, confirmPassword } = req.body || {};
+  if (typeof token !== "string" || token.length < 32 || token.length > 256) return res.status(400).json({ error: "This reset link is invalid or has expired." });
+  if (typeof password !== "string" || password.length < 12 || password.length > 128) return res.status(400).json({ error: "Use a password between 12 and 128 characters." });
+  if (password !== confirmPassword) return res.status(400).json({ error: "The passwords do not match." });
   try {
-    const logs = db.getAuditLogs();
-    res.json(logs);
+    const updated = await db.consumePasswordReset(token, password);
+    if (!updated) return res.status(400).json({ error: "This reset link is invalid, expired, or has already been used." });
+    return res.json({ success: true, message: "Password updated. Sign in with your new password." });
   } catch (error) {
-    res.status(500).json({ error: "Failed to retrieve audit logs", details: error.message });
+    if (error.message?.includes("password must")) return res.status(400).json({ error: error.message });
+    return res.status(503).json({ error: "The password could not be updated. Please try again." });
   }
 });
 
-/**
- * GET /api/admin/account
- * View current administrator profile and emergency recovery key.
- */
-router.get("/account", requireAdmin, (req, res) => {
-  try {
-    const profile = db.getAdminProfile(req.admin.email);
-    if (!profile) {
-      return res.status(404).json({ error: "Profile not found." });
-    }
-    res.json(profile);
-  } catch (error) {
-    res.status(500).json({ error: "Failed to load account profile", details: error.message });
+router.post("/recovery-key/reset", requireTrustedOrigin, recoveryLimiter, async (req, res) => {
+  const { email, recoveryKey, password, confirmPassword } = req.body || {};
+  if (!validEmail(email) || typeof recoveryKey !== "string" || typeof password !== "string" || password !== confirmPassword || password.length < 12 || password.length > 128) {
+    return res.status(400).json({ error: "Enter your administrator email, recovery key, and matching new passwords between 12 and 128 characters." });
   }
-});
-
-/**
- * PATCH /api/admin/account
- * Update administrator email or password from the dashboard.
- */
-router.patch("/account", requireAdmin, async (req, res) => {
   try {
-    const { currentPassword, newEmail, newPassword } = req.body || {};
-
-    if (!currentPassword) {
-      return res.status(400).json({ error: "Current password is required to save changes." });
-    }
-
-    const updated = await db.updateAccount({
-      adminEmail: req.admin.email,
-      currentPassword,
-      newEmail,
-      newPassword,
-    });
-
-    if (newEmail && newEmail.toLowerCase() !== req.admin.email.toLowerCase()) {
-      const session = await db.createSession(updated.email);
-      res.cookie(COOKIE_NAME, session.token, COOKIE_OPTIONS);
-    }
-
-    res.json({
+    const result = await db.resetAdminPasswordWithRecoveryKey({ email, recoveryKey, password });
+    if (!result) return res.status(401).json({ error: "The recovery details could not be verified. Check them and try again." });
+    await writeAuditSafely({ adminEmail: result.email, action: "ADMIN_PASSWORD_RECOVERED", details: "Password reset with emergency recovery key; recovery key rotated" });
+    clearSessionCookie(res);
+    return res.json({
       success: true,
-      message: "Account updated successfully.",
-      user: { email: updated.email, name: updated.name },
+      recoveryKey: result.recoveryKey,
+      message: "Password changed and all previous sessions signed out. Save your replacement recovery key now; you can also view it after signing in.",
     });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    if (error.message?.includes("password must")) return res.status(400).json({ error: "Use a new password between 12 and 128 characters." });
+    return res.status(503).json({ error: "Emergency password recovery is temporarily unavailable. No password change was confirmed." });
+  }
+});
+
+router.get("/account", requireAdmin, async (req, res) => {
+  try {
+    const account = await db.getAdminById(req.adminId);
+    if (!account) return res.status(401).json({ error: "Administrator account no longer exists." });
+    return res.json({ email: account.email, role: account.role, recoveryKey: null });
+  } catch {
+    return res.status(503).json({ error: "Account details are temporarily unavailable." });
+  }
+});
+
+router.post("/account/recovery-key/view", requireTrustedOrigin, requireAdmin, recoveryLimiter, async (req, res) => {
+  const { currentPassword } = req.body || {};
+  if (typeof currentPassword !== "string" || currentPassword.length > 128) {
+    return res.status(400).json({ error: "Enter your current password to view the recovery key." });
+  }
+  try {
+    const admin = await db.getAdminByEmail(req.adminEmail);
+    if (!admin || !verifyPassword(currentPassword, admin.salt, admin.passwordHash)) {
+      return res.status(401).json({ error: "Current password is incorrect." });
+    }
+    const recoveryKey = await db.getRecoveryKeyForAdmin(req.adminId);
+    if (!recoveryKey) return res.status(503).json({ error: "The recovery key is unavailable. Rotate it after confirming your account settings." });
+    return res.json({ recoveryKey, message: "Password verified. Keep this recovery key private." });
+  } catch {
+    return res.status(503).json({ error: "The recovery key could not be verified or retrieved." });
+  }
+});
+
+router.post("/account/recovery-key/rotate", requireTrustedOrigin, requireAdmin, async (req, res) => {
+  const { currentPassword } = req.body || {};
+  if (typeof currentPassword !== "string" || currentPassword.length > 128) return res.status(400).json({ error: "Enter your current password to rotate the recovery key." });
+  try {
+    const recoveryKey = await db.rotateRecoveryKey(req.adminId, currentPassword);
+    if (!recoveryKey) return res.status(401).json({ error: "Current password is incorrect." });
+    await writeAuditSafely({ adminId: req.adminId, adminEmail: req.adminEmail, action: "ADMIN_RECOVERY_KEY_ROTATED" });
+    return res.json({ recoveryKey, message: "Recovery key rotated. The previous key no longer works; save this new key privately." });
+  } catch {
+    return res.status(503).json({ error: "The recovery key could not be rotated." });
+  }
+});
+
+router.patch("/account/email", requireTrustedOrigin, requireAdmin, async (req, res) => {
+  const { email, currentPassword } = req.body || {};
+  if (!validEmail(email) || typeof currentPassword !== "string") return res.status(400).json({ error: "A valid email and current password are required." });
+  try {
+    const account = await db.getAdminByEmail(req.adminEmail);
+    if (!account || !verifyPassword(currentPassword, account.salt, account.passwordHash)) return res.status(401).json({ error: "Current password is incorrect." });
+    const updated = await db.updateAdminEmail(req.adminId, email);
+    if (!updated) return res.status(401).json({ error: "Administrator account no longer exists." });
+    await writeAuditSafely({ adminId: req.adminId, adminEmail: updated.email, action: "ADMIN_EMAIL_CHANGED" });
+    clearSessionCookie(res);
+    return res.json({ success: true, message: "Email updated. Sign in again using the new address." });
+  } catch (error) {
+    if (error.code === "23505") return res.status(409).json({ error: "That email address is already used by an administrator." });
+    return res.status(503).json({ error: "The email address could not be updated." });
+  }
+});
+
+router.post("/account/password", requireTrustedOrigin, requireAdmin, async (req, res) => {
+  const { currentPassword, password, confirmPassword } = req.body || {};
+  if (typeof currentPassword !== "string" || typeof password !== "string" || password !== confirmPassword) {
+    return res.status(400).json({ error: "Enter the current password and matching new passwords." });
+  }
+  try {
+    const updated = await db.changeAdminPassword(req.adminId, currentPassword, password);
+    if (!updated) return res.status(401).json({ error: "Current password is incorrect." });
+    await writeAuditSafely({ adminId: req.adminId, adminEmail: req.adminEmail, action: "ADMIN_PASSWORD_CHANGED" });
+    clearSessionCookie(res);
+    return res.json({ success: true, message: "Password updated. Sign in again with the new password." });
+  } catch (error) {
+    if (error.message?.includes("password must")) return res.status(400).json({ error: error.message });
+    return res.status(503).json({ error: "The password could not be updated." });
+  }
+});
+
+router.get("/stats", requireAdmin, async (req, res) => {
+  try {
+    return res.json(await db.getStats());
+  } catch {
+    return res.status(503).json({ error: "Dashboard statistics are temporarily unavailable." });
+  }
+});
+
+router.get("/inquiries", requireAdmin, async (req, res) => {
+  const parsedLimit = Number.parseInt(String(req.query.limit || "100"), 10);
+  const limit = Number.isInteger(parsedLimit) ? Math.max(1, Math.min(parsedLimit, 200)) : 100;
+  try {
+    return res.json(await db.getContactInquiries({ limit }));
+  } catch {
+    return res.status(503).json({ error: "Customer inquiries are temporarily unavailable." });
+  }
+});
+
+router.get("/products", requireAdmin, async (req, res) => {
+  const category = typeof req.query.category === "string" ? req.query.category.slice(0, 80) : undefined;
+  const q = typeof req.query.q === "string" ? req.query.q.slice(0, 100) : undefined;
+  try {
+    return res.json(await db.getProducts({ category, q }));
+  } catch {
+    return res.status(503).json({ error: "Products are temporarily unavailable." });
+  }
+});
+
+router.get("/products/:id/images", requireAdmin, async (req, res) => {
+  try {
+    const images = await db.getProductImageAssets(req.params.id);
+    if (!images) return res.status(404).json({ error: "Product not found." });
+    return res.json(images);
+  } catch {
+    return res.status(503).json({ error: "Product images are temporarily unavailable." });
+  }
+});
+
+router.get("/image-cleanup", requireAdmin, async (_req, res) => {
+  try {
+    return res.json({ ...(await db.getCloudinaryCleanupStatus()), configured: Boolean(getCloudinary()) });
+  } catch {
+    return res.status(503).json({ error: "Image cleanup status is temporarily unavailable." });
+  }
+});
+
+router.post("/image-cleanup/retry", requireTrustedOrigin, requireAdmin, imageCleanupLimiter, async (_req, res) => {
+  try {
+    const result = await runCloudinaryCleanup({ bypassBackoff: true });
+    if (result.unavailable) return res.status(503).json({ error: "Image storage is not configured; queued files remain safely recorded." });
+    if (result.skipped) return res.json({ success: true, skipped: true, message: "Another cleanup worker is running. Pending records remain safely queued." });
+    return res.json({ success: true, ...result, message: result.attempted
+      ? (result.failedCount
+        ? "Cleanup ran; some images remain queued for a later retry."
+        : (result.deferredCount ? "Cleanup ran; uncertain uploads reported not found remain queued for scheduled retry." : "Cleanup attempts completed."))
+      : (result.eligibleCount || result.pendingCount || result.activeReservations
+        ? `No provider deletion completed. ${result.skippedReferenced} item(s) were still referenced, ${result.skippedReserved} remain reserved, ${result.eligibleCount} were eligible, ${result.pendingCount} deletion(s) remain queued, and ${result.activeReservations} upload reservation(s) remain active.`
+        : "No images are waiting for cleanup.") });
+  } catch {
+    return res.status(503).json({ error: "Image cleanup could not run. Pending records remain queued." });
+  }
+});
+
+router.post("/products", requireTrustedOrigin, requireAdmin, async (req, res) => {
+  const input = { ...req.body };
+  delete input.images;
+  const validationError = validateProduct(input);
+  if (validationError) return res.status(400).json({ error: validationError });
+  try {
+    const product = await db.createProduct({ ...input, images: [] });
+    await writeAuditSafely({ adminId: req.adminId, adminEmail: req.adminEmail, action: "CREATE_PRODUCT", productId: product.id, details: `Created product: ${product.name}` });
+    return res.status(201).json(product);
+  } catch {
+    return res.status(400).json({ error: "The product could not be created. Check its name and category." });
+  }
+});
+
+router.patch("/products/:id", requireTrustedOrigin, requireAdmin, async (req, res) => {
+  const allowed = new Set(["name", "categoryId", "description", "specifications", "availability"]);
+  const updates = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+  if (Object.keys(updates).length === 0 || Object.keys(updates).some((key) => !allowed.has(key))) return res.status(400).json({ error: "Only product details and availability can be updated here." });
+  const validationError = validateProduct(updates, { partial: true });
+  if (validationError) return res.status(400).json({ error: validationError });
+  try {
+    const product = await db.updateProduct(req.params.id, updates);
+    if (!product) return res.status(404).json({ error: "Product not found." });
+    await writeAuditSafely({ adminId: req.adminId, adminEmail: req.adminEmail, action: "UPDATE_PRODUCT", productId: product.id, details: `Updated product: ${product.name}` });
+    return res.json(product);
+  } catch {
+    return res.status(400).json({ error: "The product could not be updated. Check its details and category." });
+  }
+});
+
+router.delete("/products/:id", requireTrustedOrigin, requireAdmin, async (req, res) => {
+  try {
+    const product = await db.getProductById(req.params.id);
+    if (!product) return res.status(404).json({ error: "Product not found." });
+    const deleted = await db.deleteProductAndQueueImageCleanup(product.id);
+    if (!deleted) return res.status(404).json({ error: "Product not found." });
+    await writeAuditSafely({ adminId: req.adminId, adminEmail: req.adminEmail, action: "DELETE_PRODUCT", productId: product.id, details: `Deleted product: ${product.name}` });
+    let imageCleanupPending = deleted.queuedImageCount > 0;
+    try {
+      const cloudinaryClient = getCloudinary();
+      if (cloudinaryClient) await runCloudinaryCleanup();
+      imageCleanupPending = (await db.countPendingCloudinaryImageDeletions()) > 0;
+    } catch {
+      imageCleanupPending = true;
+    }
+    return res.json({ success: true, deletedId: product.id, name: product.name, imageCleanupPending });
+  } catch {
+    return res.status(503).json({ error: "The product could not be deleted." });
+  }
+});
+
+router.post("/products/:id/images", requireTrustedOrigin, requireAdmin, imageUploadLimiter, async (req, res, next) => {
+  const cloudinaryClient = getCloudinary();
+  if (!cloudinaryClient) return res.status(503).json({ error: "Product image uploads are not enabled. No images were stored." });
+  try {
+    if (!await db.getProductById(req.params.id)) return res.status(404).json({ error: "Product not found." });
+    if (await db.countPendingCloudinaryImageDeletions()) await runCloudinaryCleanup();
+  } catch {
+    return res.status(503).json({ error: "Product data or image cleanup status is temporarily unavailable." });
+  }
+  uploadProductImages.array("photos", config.uploadMaxFiles)(req, res, async (error) => {
+    if (error) {
+      await Promise.allSettled((req.files || []).map((file) => fs.unlink(file.path)));
+      return res.status(400).json({ error: "Image upload rejected. Choose up to 10 supported images, each no larger than 10 MB." });
+    }
+    next();
+  });
+}, async (req, res) => {
+  const client = getCloudinary();
+  if (!client) return res.status(503).json({ error: "Image storage is unavailable." });
+  const files = req.files || [];
+  if (files.length === 0) return res.status(400).json({ error: "Select at least one image." });
+  const uploaded = [];
+  let reservations = [];
+  let renewalTimer;
+  try {
+    for (const file of files) {
+      const detected = await fileTypeFromFile(file.path);
+      if (!detected || !allowedImageTypes.has(detected.mime)) {
+        return res.status(400).json({ error: "One or more files are not valid JPEG, PNG, WebP, or AVIF images. No images were uploaded or attached." });
+      }
+    }
+
+    const reservationToken = crypto.randomUUID();
+    const uploadPlans = files.map((file) => ({ file, publicId: `daspar/products/${crypto.randomUUID()}`, reservationToken }));
+    reservations = uploadPlans.map((plan) => ({ providerPublicId: plan.publicId, reservationToken }));
+    try {
+      if (!await db.reserveCloudinaryImageUploads(req.params.id, reservations)) return res.status(503).json({ error: "Image upload could not reserve safe cleanup tracking; no images were uploaded." });
+    } catch {
+      return res.status(503).json({ error: "Image upload was not attempted because cleanup tracking is unavailable." });
+    }
+    renewalTimer = setInterval(() => {
+      db.renewCloudinaryImageUploadReservations(reservations.map((item) => item.providerPublicId), reservationToken)
+        .then((renewed) => { if (renewed !== reservations.length) console.error("[image-cleanup] an image upload reservation could not be renewed"); })
+        .catch(() => console.error("[image-cleanup] an image upload reservation could not be renewed"));
+    }, 60_000);
+    renewalTimer.unref();
+
+    for (const plan of uploadPlans) {
+      const result = await client.uploader.upload(plan.file.path, {
+        public_id: plan.publicId, resource_type: "image", unique_filename: false, overwrite: false,
+      });
+      if (result.public_id !== plan.publicId) {
+        if (typeof result.public_id === "string" && result.public_id.length > 0) {
+          uploaded.push({ public_id: result.public_id, secure_url: result.secure_url, format: result.format });
+        }
+        throw new Error("The image provider returned an unexpected asset identifier.");
+      }
+      uploaded.push({ public_id: result.public_id, secure_url: result.secure_url, format: result.format });
+    }
+    const assets = uploaded.map((item) => ({ assetUrl: item.secure_url, providerPublicId: item.public_id }));
+    const product = req.query.replace === "true"
+      ? await db.replaceProductImages(req.params.id, assets, { reservationToken })
+      : await db.addProductImages(req.params.id, assets, { reservationToken });
+    if (!product) {
+      const cleanup = await removeCloudinaryUploads(client, uploaded, reservations);
+      return res.status(404).json({ error: (cleanup.failedCount || cleanup.deferredCount || cleanup.queuePersistenceFailed)
+        ? "Product not found. No images were attached; some temporary provider files may need cleanup."
+        : "Product not found. Uploaded images were removed." });
+    }
+    const cleanup = await runCloudinaryCleanup().catch(() => ({ pendingCount: 1, failedCount: 1 }));
+    await writeAuditSafely({ adminId: req.adminId, adminEmail: req.adminEmail, action: "UPLOAD_IMAGES", productId: product.id, details: `Uploaded ${uploaded.length} validated product image(s)` });
+    return res.json({ success: true, product, uploadedImages: uploaded.map((item) => item.secure_url), cleanupPending: Number(cleanup.pendingCount || 0) > 0 });
+  } catch {
+    const cleanup = await removeCloudinaryUploads(client, uploaded, reservations);
+    return res.status(503).json({ error: (cleanup.failedCount || cleanup.deferredCount || cleanup.queuePersistenceFailed)
+      ? "The images could not be saved. No images were attached to the product; some temporary provider files may need cleanup."
+      : "The images could not be saved. Any incomplete upload was removed." });
+  } finally {
+    if (renewalTimer) clearInterval(renewalTimer);
+    await Promise.allSettled(files.map((file) => fs.unlink(file.path)));
+  }
+});
+
+router.delete("/products/:id/images", requireTrustedOrigin, requireAdmin, imageCleanupLimiter, async (req, res) => {
+  const assetUrl = typeof req.body?.assetUrl === "string" ? req.body.assetUrl : "";
+  if (!assetUrl || assetUrl.length > 2048) return res.status(400).json({ error: "Choose a valid product image to remove." });
+  try {
+    const product = await db.removeProductImage(req.params.id, assetUrl);
+    if (!product) return res.status(404).json({ error: "Product not found." });
+    let cleanup = { pendingCount: await db.countPendingCloudinaryImageDeletions() };
+    const client = getCloudinary();
+    if (client) cleanup = await runCloudinaryCleanup();
+    await writeAuditSafely({ adminId: req.adminId, adminEmail: req.adminEmail, action: "REMOVE_PRODUCT_IMAGE", productId: product.id, details: "Removed a product image" });
+    return res.json({ success: true, product, cleanupPending: cleanup.pendingCount > 0 });
+  } catch {
+    return res.status(503).json({ error: "The image could not be removed. Product records were preserved." });
+  }
+});
+
+router.get("/audit-logs", requireAdmin, async (req, res) => {
+  try {
+    return res.json(await db.getAuditLogs());
+  } catch {
+    return res.status(503).json({ error: "Audit history is temporarily unavailable." });
   }
 });
 
 export default router;
-

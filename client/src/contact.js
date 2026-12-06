@@ -1,3 +1,5 @@
+import { apiFetch } from "./api.js";
+
 const form = document.querySelector("#contact-form");
 if (form) {
   const status = document.querySelector("#form-status");
@@ -7,6 +9,8 @@ if (form) {
     { input: form.elements.subject, error: document.querySelector("#subject-error"), label: "Subject" },
     { input: form.elements.message, error: document.querySelector("#message-error"), label: "Message" },
   ];
+  const submitButton = form.querySelector('button[type="submit"]');
+  let submitting = false;
 
   function validate(field) {
     const value = field.input.value.trim();
@@ -29,6 +33,7 @@ if (form) {
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (submitting) return;
     status.textContent = "";
     const invalidFields = fields.filter((field) => !validate(field));
     if (invalidFields.length) {
@@ -38,42 +43,45 @@ if (form) {
     }
 
     const formData = new FormData(form);
-    const name = String(formData.get("name") || "").trim();
-    const email = String(formData.get("email") || "").trim();
-    const subject = String(formData.get("subject") || "").trim();
-    const message = String(formData.get("message") || "").trim();
+    const inquiry = {
+      name: String(formData.get("name") || "").trim(),
+      email: String(formData.get("email") || "").trim(),
+      subject: String(formData.get("subject") || "").trim(),
+      message: String(formData.get("message") || "").trim(),
+    };
 
-    status.textContent = "Sending inquiry...";
+    status.textContent = "Submitting your inquiry...";
     status.style.color = "var(--color-primary, #0369a1)";
+    submitting = true;
+    if (submitButton) submitButton.disabled = true;
 
     try {
-      const response = await fetch("/api/contact-inquiries", {
+      const response = await apiFetch("/api/contact-inquiries", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, email, subject, message }),
+        body: JSON.stringify(inquiry),
+        cache: "no-store",
       });
-
-      if (response.ok) {
-        status.textContent = "Thank you! Your inquiry has been sent to DASPAR Sounds & Entertainment. We will get back to you shortly.";
-        status.style.color = "#15803d";
-        form.reset();
+      const isJson = /application\/json/i.test(response.headers.get("content-type") || "");
+      const result = isJson ? await response.json().catch(() => ({})) : {};
+      if (!response.ok || result.success !== true) {
+        const message = response.status === 429 && Number.isFinite(result.retryAfter)
+          ? `${result.message || "Too many contact submissions."} Please try again in about ${Math.max(1, Math.ceil(result.retryAfter / 60))} minute(s).`
+          : result.message || result.error || "Sorry, we couldn't send your inquiry. Please try again or contact DASPAR by phone or WhatsApp.";
+        status.textContent = message;
+        status.style.color = "#dc2626";
         return;
       }
-    } catch {
-      // Backend not running or static host; proceed to mailto fallback
-    }
 
-    // Fallback: open mail application
-    const body = [
-      `Name: ${name}`,
-      `Email: ${email}`,
-      "",
-      message,
-    ].join("\n");
-    const draftUrl = `mailto:dasparent@outlook.com?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
-    status.textContent = "Opening an email draft in your mail application. Review and send it there.";
-    status.style.color = "inherit";
-    window.location.href = draftUrl;
+      status.textContent = result.message || "Thank you. DASPAR's email service accepted your inquiry for sending.";
+      status.style.color = "#15803d";
+      form.reset();
+    } catch {
+      status.textContent = "Sorry, we couldn't confirm that your inquiry was sent. Please try again or contact DASPAR by phone or WhatsApp.";
+      status.style.color = "#dc2626";
+    } finally {
+      submitting = false;
+      if (submitButton) submitButton.disabled = false;
+    }
   });
 }
-

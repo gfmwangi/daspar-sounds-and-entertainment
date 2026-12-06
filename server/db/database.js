@@ -1,488 +1,874 @@
-import fs from "node:fs/promises";
-import path from "node:path";
+import crypto from "node:crypto";
+import pg from "pg";
 import { config } from "../config.js";
-import { hashPassword, generateSalt, generateSessionToken, generateRecoveryKey, verifyPassword } from "../services/authService.js";
+import { hashPassword, generateSalt, generateSessionToken, verifyPassword } from "../services/authService.js";
+import { PRODUCT_CATEGORIES, PRODUCTS } from "../../client/src/data/products.js";
+import { runMigrations } from "./migrate.js";
 
-import { PRODUCT_CATEGORIES as SEED_CATEGORIES, PRODUCTS as SEED_PRODUCTS } from "../../client/src/data/products.js";
+const { Pool } = pg;
+const SEED_KEY = "catalog-source-2026-10";
 
-class Database {
+const productColumns = `
+  id, name, category_id AS "categoryId", category_label AS "categoryLabel",
+  product_group AS "group", description, specifications, images, availability,
+  created_at AS "createdAt", updated_at AS "updatedAt"`;
+
+function hashToken(token) {
+  return crypto.createHmac("sha256", config.sessionSecret).update(token, "utf8").digest("hex");
+}
+
+function normalizeRecoveryKey(value) {
+  const key = String(value || "").trim().toUpperCase();
+  return /^DASPAR-(?:[0-9A-F]{4}-){9}[0-9A-F]{4}$/.test(key) ? key : null;
+}
+
+function makeRecoveryKey() {
+  const groups = crypto.randomBytes(20).toString("hex").toUpperCase().match(/.{4}/g);
+  return `DASPAR-${groups.join("-")}`;
+}
+
+function recoveryEncryptionKey() {
+  return crypto.createHash("sha256").update("daspar:recovery-key-encryption:v1\0", "utf8").update(config.sessionSecret, "utf8").digest();
+}
+
+function encryptRecoveryKey(key) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", recoveryEncryptionKey(), iv);
+  cipher.setAAD(Buffer.from("daspar-recovery-key-v1", "utf8"));
+  const encrypted = Buffer.concat([cipher.update(key, "utf8"), cipher.final()]);
+  return `v1.${iv.toString("base64url")}.${cipher.getAuthTag().toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+
+function decryptRecoveryKey(payload) {
+  const [version, ivText, tagText, encryptedText] = String(payload || "").split(".");
+  if (version !== "v1" || !ivText || !tagText || !encryptedText) throw new Error("The saved recovery key is unavailable. Rotate it from Account Settings.");
+  try {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", recoveryEncryptionKey(), Buffer.from(ivText, "base64url"));
+    decipher.setAAD(Buffer.from("daspar-recovery-key-v1", "utf8"));
+    decipher.setAuthTag(Buffer.from(tagText, "base64url"));
+    return Buffer.concat([decipher.update(Buffer.from(encryptedText, "base64url")), decipher.final()]).toString("utf8");
+  } catch {
+    throw new Error("The saved recovery key cannot be decrypted. Rotate it from Account Settings after signing in.");
+  }
+}
+
+function matchesRecoveryKey(candidate, storedHash) {
+  const normalized = normalizeRecoveryKey(candidate);
+  if (!normalized || typeof storedHash !== "string") return false;
+  const actual = Buffer.from(hashToken(normalized), "hex");
+  const expected = Buffer.from(storedHash, "hex");
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
+function mapDate(value) {
+  return value instanceof Date ? value.toISOString() : value;
+}
+
+function mapProduct(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    createdAt: mapDate(row.createdAt),
+    updatedAt: mapDate(row.updatedAt),
+  };
+}
+
+function slugify(value) {
+  const result = String(value || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return result || `product-${crypto.randomUUID()}`;
+}
+
+export class Database {
   constructor() {
-    this.filePath = config.databaseFile;
-    this.data = {
-      setupCompleted: false,
-      categories: [],
-      products: [],
-      admins: [],
-      sessions: [],
-      contactInquiries: [],
-      auditLogs: [],
-    };
+    this.pool = new Pool({
+      connectionString: config.databaseUrl,
+      ssl: config.databaseSsl ? { rejectUnauthorized: true } : undefined,
+      max: 10,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
+      application_name: "daspar-sounds-and-entertainment",
+    });
     this.initialized = false;
   }
 
   async init() {
     if (this.initialized) return;
-
-    const dir = path.dirname(this.filePath);
-    await fs.mkdir(dir, { recursive: true });
-
-    let existingData = null;
-    try {
-      const content = await fs.readFile(this.filePath, "utf-8");
-      existingData = JSON.parse(content);
-    } catch {
-      // File does not exist or is corrupted; start with fresh structure
-      existingData = null;
-    }
-
-    if (existingData && typeof existingData === "object") {
-      this.data = {
-        setupCompleted: existingData.setupCompleted ?? false,
-        categories: existingData.categories || [],
-        products: existingData.products || [],
-        admins: existingData.admins || [],
-        sessions: existingData.sessions || [],
-        contactInquiries: existingData.contactInquiries || [],
-        auditLogs: existingData.auditLogs || [],
-      };
-    }
-
-    let shouldSave = false;
-
-    // Seed categories if missing
-    if (this.data.categories.length === 0) {
-      this.data.categories = SEED_CATEGORIES.map((cat) => ({ ...cat }));
-      shouldSave = true;
-    }
-
-    // Seed products if missing
-    if (this.data.products.length === 0) {
-      this.data.products = SEED_PRODUCTS.map((prod) => ({
-        ...prod,
-        specifications: prod.specifications ? [...prod.specifications] : [],
-        images: prod.images ? [...prod.images] : [],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      }));
-      shouldSave = true;
-    }
-
-    // Seed initial admin user if no admins exist
-    if (this.data.admins.length === 0) {
-      const salt = generateSalt();
-      const passwordHash = hashPassword(config.adminInitialPassword, salt);
-      const recoveryKey = generateRecoveryKey();
-      this.data.admins.push({
-        id: "admin-default",
-        name: "DASPAR Administrator",
-        email: config.adminEmail,
-        salt,
-        passwordHash,
-        recoveryKey,
-        role: "admin",
-        createdAt: new Date().toISOString(),
-        isPersonalized: false,
-      });
-      shouldSave = true;
-      console.log(`[Database] Initial admin created with email: ${config.adminEmail}`);
-    }
-
-    // Ensure all admin records have an emergency recovery key
-    for (const admin of this.data.admins) {
-      if (!admin.recoveryKey) {
-        admin.recoveryKey = generateRecoveryKey();
-        shouldSave = true;
-      }
-    }
-
-
-    // Clean expired sessions on startup
-    const now = Date.now();
-    const initialSessionCount = this.data.sessions.length;
-    this.data.sessions = this.data.sessions.filter((s) => s.expiresAt > now);
-    if (this.data.sessions.length !== initialSessionCount) {
-      shouldSave = true;
-    }
-
-    if (shouldSave || !existingData) {
-      await this.save();
-    }
-
+    await this.pool.query("SELECT 1");
+    await runMigrations(this.pool);
+    await this.seedCatalog();
     this.initialized = true;
   }
 
-  async save() {
-    const tempFile = `${this.filePath}.tmp.${Date.now()}`;
-    const serialized = JSON.stringify(this.data, null, 2);
-    await fs.writeFile(tempFile, serialized, "utf-8");
-    await fs.rename(tempFile, this.filePath);
+  async close() {
+    await this.pool.end();
+    this.initialized = false;
   }
 
-  // Categories
-  getCategories() {
-    return [...this.data.categories];
-  }
-
-  getCategoryById(id) {
-    return this.data.categories.find((c) => c.id === id) || null;
-  }
-
-  // Products
-  getProducts({ category, q } = {}) {
-    let result = this.data.products;
-
-    if (category && category !== "all") {
-      result = result.filter((p) => p.categoryId === category);
+  async transaction(callback) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const value = await callback(client);
+      await client.query("COMMIT");
+      return value;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
     }
-
-    if (q) {
-      const term = q.trim().toLowerCase();
-      result = result.filter((p) => {
-        const text = `${p.name} ${p.categoryLabel} ${p.description || ""} ${p.group || ""}`.toLowerCase();
-        return text.includes(term);
-      });
-    }
-
-    return [...result];
   }
 
-  getProductById(id) {
-    return this.data.products.find((p) => p.id === id) || null;
+  async seedCatalog() {
+    await this.transaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["daspar:initial-catalog-seed"]);
+      const seeded = await client.query("SELECT 1 FROM catalog_seed_runs WHERE seed_key = $1", [SEED_KEY]);
+      if (seeded.rowCount > 0) return;
+
+      for (const [index, category] of PRODUCT_CATEGORIES.entries()) {
+        await client.query(
+          `INSERT INTO categories(id, label, category_group, sort_order)
+           VALUES($1, $2, $3, $4) ON CONFLICT(id) DO NOTHING`,
+          [category.id, category.label, category.group, index],
+        );
+      }
+
+      for (const product of PRODUCTS) {
+        const category = PRODUCT_CATEGORIES.find((item) => item.id === product.categoryId);
+        if (!category) throw new Error(`Catalogue seed references missing category: ${product.categoryId}`);
+        await client.query(
+          `INSERT INTO products(id, name, category_id, category_label, product_group, description,
+             specifications, images, availability)
+           VALUES($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9)
+           ON CONFLICT(id) DO NOTHING`,
+          [product.id, product.name, product.categoryId, category.label, category.group,
+            product.description || "", JSON.stringify(product.specifications || []),
+            JSON.stringify(product.images || []), product.availability || "in_stock"],
+        );
+      }
+
+      await client.query(
+        `INSERT INTO catalog_seed_runs(seed_key, product_count, category_count) VALUES($1, $2, $3)`,
+        [SEED_KEY, PRODUCTS.length, PRODUCT_CATEGORIES.length],
+      );
+    });
+  }
+
+  async getCategories() {
+    const result = await this.pool.query(
+      `SELECT id, label, category_group AS "group" FROM categories ORDER BY sort_order, id`,
+    );
+    return result.rows;
+  }
+
+  async getCategoryById(id) {
+    const result = await this.pool.query(
+      `SELECT id, label, category_group AS "group" FROM categories WHERE id = $1`, [id],
+    );
+    return result.rows[0] || null;
+  }
+
+  async getProducts({ category, q } = {}) {
+    const term = String(q || "").trim().replace(/[\\%_]/g, "\\$&");
+    const result = await this.pool.query(
+      `SELECT ${productColumns} FROM products
+       WHERE ($1::text IS NULL OR $1 = 'all' OR category_id = $1)
+         AND ($2::text = '' OR (name || ' ' || category_label || ' ' || description || ' ' || product_group) ILIKE '%' || $2 || '%' ESCAPE E'\\\\')
+       ORDER BY created_at DESC, id`,
+      [category || null, term],
+    );
+    return result.rows.map(mapProduct);
+  }
+
+  async getProductById(id, client = this.pool) {
+    const result = await client.query(`SELECT ${productColumns} FROM products WHERE id = $1`, [id]);
+    return mapProduct(result.rows[0]);
   }
 
   async createProduct({ name, categoryId, description = "", specifications = [], images = [], availability = "in_stock" }) {
-    const category = this.getCategoryById(categoryId);
-    if (!category) {
-      throw new Error(`Invalid category ID: "${categoryId}"`);
-    }
-
-    // Slugify name for a readable ID, check collision
-    let baseId = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-    if (!baseId) baseId = `product-${Date.now()}`;
-    let uniqueId = baseId;
-    let counter = 1;
-    while (this.data.products.some((p) => p.id === uniqueId)) {
-      uniqueId = `${baseId}-${counter++}`;
-    }
-
-    const newProduct = {
-      id: uniqueId,
-      name: name.trim(),
-      categoryId: category.id,
-      categoryLabel: category.label,
-      group: category.group,
-      description: (description || "").trim(),
-      specifications: Array.isArray(specifications) ? specifications : [],
-      images: Array.isArray(images) ? images : [],
-      availability: ["in_stock", "out_of_stock", "pending"].includes(availability) ? availability : "in_stock",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    this.data.products.unshift(newProduct);
-    await this.save();
-    return newProduct;
+    const category = await this.getCategoryById(categoryId);
+    if (!category) throw new Error("Choose a valid product category.");
+    const baseId = slugify(name);
+    return this.transaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:product:${baseId}`]);
+      for (let suffix = 0; suffix < 10_000; suffix += 1) {
+        const id = suffix === 0 ? baseId : `${baseId}-${suffix}`;
+        const result = await client.query(
+          `INSERT INTO products(id, name, category_id, category_label, product_group, description,
+             specifications, images, availability)
+           VALUES($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9)
+           ON CONFLICT(id) DO NOTHING RETURNING ${productColumns}`,
+          [id, String(name).trim(), category.id, category.label, category.group, String(description || "").trim(),
+            JSON.stringify(specifications), JSON.stringify(images), availability],
+        );
+        if (result.rowCount > 0) return mapProduct(result.rows[0]);
+      }
+      throw new Error("Could not allocate a unique product identifier.");
+    });
   }
 
   async updateProduct(id, updates) {
-    const index = this.data.products.findIndex((p) => p.id === id);
-    if (index === -1) {
-      return null;
-    }
+    return this.transaction(async (client) => {
+      const lockedProduct = await client.query(`SELECT ${productColumns} FROM products WHERE id=$1 FOR UPDATE`, [id]);
+      const current = mapProduct(lockedProduct.rows[0]);
+      if (!current) return null;
+      const category = updates.categoryId ? await this.getCategoryById(updates.categoryId) : {
+        id: current.categoryId, label: current.categoryLabel, group: current.group,
+      };
+      if (!category) throw new Error("Choose a valid product category.");
 
-    const current = this.data.products[index];
-    const category = updates.categoryId ? this.getCategoryById(updates.categoryId) : this.getCategoryById(current.categoryId);
-
-    const updated = {
-      ...current,
-      name: updates.name !== undefined ? updates.name.trim() : current.name,
-      categoryId: category ? category.id : current.categoryId,
-      categoryLabel: category ? category.label : current.categoryLabel,
-      group: category ? category.group : current.group,
-      description: updates.description !== undefined ? updates.description.trim() : current.description,
-      specifications: updates.specifications !== undefined ? updates.specifications : current.specifications,
-      images: updates.images !== undefined ? updates.images : current.images,
-      availability: updates.availability !== undefined ? updates.availability : current.availability,
-      updatedAt: new Date().toISOString(),
-    };
-
-    this.data.products[index] = updated;
-    await this.save();
-    return updated;
+      const values = [id,
+        updates.name === undefined ? current.name : String(updates.name).trim(),
+        category.id, category.label, category.group,
+        updates.description === undefined ? current.description : String(updates.description).trim(),
+        JSON.stringify(updates.specifications === undefined ? current.specifications : updates.specifications)];
+      const imageUpdate = updates.images === undefined ? "" : `, images=$${values.push(JSON.stringify(updates.images))}::jsonb`;
+      values.push(updates.availability === undefined ? current.availability : updates.availability);
+      const availabilityParameter = values.length;
+      const result = await client.query(
+        `UPDATE products SET name=$2, category_id=$3, category_label=$4, product_group=$5,
+           description=$6, specifications=$7::jsonb${imageUpdate}, availability=$${availabilityParameter}, updated_at=NOW()
+         WHERE id=$1 RETURNING ${productColumns}`,
+        values,
+      );
+      return mapProduct(result.rows[0]);
+    });
   }
 
   async deleteProduct(id) {
-    const index = this.data.products.findIndex((p) => p.id === id);
-    if (index === -1) {
-      return false;
-    }
-
-    this.data.products.splice(index, 1);
-    await this.save();
-    return true;
+    const result = await this.pool.query("DELETE FROM products WHERE id = $1 RETURNING id", [id]);
+    return result.rowCount > 0;
   }
 
-  async addProductImage(id, filename) {
-    const product = this.getProductById(id);
+  async deleteProductAndQueueImageCleanup(id) {
+    return this.transaction(async (client) => {
+      const product = await client.query("SELECT id FROM products WHERE id=$1 FOR UPDATE", [id]);
+      if (product.rowCount === 0) return null;
+      const assets = await client.query("SELECT provider_public_id FROM product_image_assets WHERE product_id=$1", [id]);
+      const publicIds = assets.rows.map((row) => row.provider_public_id).sort();
+      for (const publicId of publicIds) await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${publicId}`]);
+      let queuedCount = 0;
+      for (const publicId of publicIds) {
+        const queued = await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason)
+          SELECT $1, 'deletion' WHERE NOT EXISTS (SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 AND product_id<>$2)
+          ON CONFLICT(provider_public_id) DO NOTHING RETURNING provider_public_id`, [publicId, id]);
+        queuedCount += queued.rowCount;
+      }
+      await client.query("DELETE FROM products WHERE id=$1", [id]);
+      return { id, queuedImageCount: queuedCount };
+    });
+  }
+
+  async queueCloudinaryImageDeletions(publicIds, { uncertainUpload = false } = {}) {
+    const uniqueIds = [...new Set((publicIds || []).filter((id) => typeof id === "string" && id.length > 0))];
+    if (uniqueIds.length === 0) return 0;
+    return this.transaction(async (client) => {
+      let inserted = 0;
+      for (const publicId of uniqueIds) {
+        const reason = uncertainUpload ? "uncertain_upload" : "deletion";
+        const result = await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason, uncertain_since)
+          VALUES($1,$2,CASE WHEN $2='uncertain_upload' THEN NOW() ELSE NULL END) ON CONFLICT(provider_public_id) DO NOTHING`, [publicId, reason]);
+        inserted += result.rowCount;
+        if (uncertainUpload) await client.query(`UPDATE pending_cloudinary_image_deletions
+          SET cleanup_reason='uncertain_upload', uncertain_since=COALESCE(uncertain_since,NOW()) WHERE provider_public_id=$1`, [publicId]);
+      }
+      return inserted;
+    });
+  }
+
+  async reserveCloudinaryImageUploads(productId, reservations) {
+    return this.transaction(async (client) => {
+      if (!(await client.query("SELECT id FROM products WHERE id=$1 FOR UPDATE", [productId])).rowCount) return false;
+      for (const item of [...reservations].sort((a, b) => a.providerPublicId.localeCompare(b.providerPublicId))) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${item.providerPublicId}`]);
+        const exists = await client.query(`SELECT 1 FROM product_image_assets WHERE provider_public_id=$1
+          UNION ALL SELECT 1 FROM pending_cloudinary_image_deletions WHERE provider_public_id=$1
+          UNION ALL SELECT 1 FROM cloudinary_image_upload_reservations WHERE provider_public_id=$1 LIMIT 1`, [item.providerPublicId]);
+        if (exists.rowCount) return false;
+      }
+      for (const item of reservations) {
+        await client.query(`INSERT INTO cloudinary_image_upload_reservations(provider_public_id,reservation_token,product_id,expires_at)
+          VALUES($1,$2,$3,NOW()+INTERVAL '15 minutes')`, [item.providerPublicId, item.reservationToken, productId]);
+      }
+      return true;
+    });
+  }
+
+  async renewCloudinaryImageUploadReservations(publicIds, reservationToken) {
+    const result = await this.pool.query(`UPDATE cloudinary_image_upload_reservations SET expires_at=NOW()+INTERVAL '15 minutes'
+      WHERE provider_public_id=ANY($1::text[]) AND reservation_token=$2 AND expires_at>NOW()`, [publicIds, reservationToken]);
+    return result.rowCount;
+  }
+
+  async failCloudinaryImageUploadReservations(reservations, { uncertainUpload = true } = {}) {
+    return this.transaction(async (client) => {
+      let queued = 0;
+      for (const item of [...reservations].sort((a, b) => a.providerPublicId.localeCompare(b.providerPublicId))) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${item.providerPublicId}`]);
+        const removed = await client.query(`DELETE FROM cloudinary_image_upload_reservations
+          WHERE provider_public_id=$1 AND reservation_token=$2 RETURNING provider_public_id`, [item.providerPublicId, item.reservationToken]);
+        if (removed.rowCount) {
+          const reason = uncertainUpload ? "uncertain_upload" : "deletion";
+          const inserted = await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason, uncertain_since)
+            VALUES($1,$2,CASE WHEN $2='uncertain_upload' THEN NOW() ELSE NULL END)
+            ON CONFLICT(provider_public_id) DO NOTHING RETURNING provider_public_id`, [item.providerPublicId, reason]);
+          queued += inserted.rowCount;
+          if (uncertainUpload) await client.query(`UPDATE pending_cloudinary_image_deletions
+            SET cleanup_reason='uncertain_upload', uncertain_since=COALESCE(uncertain_since,NOW()) WHERE provider_public_id=$1`, [item.providerPublicId]);
+        }
+      }
+      return queued;
+    });
+  }
+
+  async getCloudinaryCleanupCandidates(limit = 100, { bypassBackoff = false } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number.parseInt(limit, 10) || 100, 500));
+    const result = await this.pool.query(`
+      SELECT provider_public_id AS "providerPublicId" FROM pending_cloudinary_image_deletions
+      WHERE ($2::boolean OR retry_after IS NULL OR retry_after<=NOW())
+        AND (cleanup_started_at IS NULL OR cleanup_started_at<=NOW()-INTERVAL '10 minutes')
+      UNION
+      SELECT provider_public_id AS "providerPublicId" FROM cloudinary_image_upload_reservations WHERE expires_at<=NOW()
+      ORDER BY "providerPublicId" LIMIT $1`, [safeLimit, bypassBackoff]);
+    return result.rows;
+  }
+
+  async countCloudinaryCleanupCandidates({ bypassBackoff = false } = {}) {
+    const result = await this.pool.query(`SELECT COUNT(*)::int AS count FROM (
+      SELECT provider_public_id FROM pending_cloudinary_image_deletions
+      WHERE ($1::boolean OR retry_after IS NULL OR retry_after<=NOW())
+        AND (cleanup_started_at IS NULL OR cleanup_started_at<=NOW()-INTERVAL '10 minutes')
+      UNION SELECT provider_public_id FROM cloudinary_image_upload_reservations WHERE expires_at<=NOW()
+    ) eligible`, [bypassBackoff]);
+    return result.rows[0].count;
+  }
+
+  async getPendingCloudinaryImageDeletions(limit = 100, { readyOnly = false } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number.parseInt(limit, 10) || 100, 500));
+    const result = await this.pool.query(
+      `SELECT provider_public_id AS "providerPublicId", queued_at AS "queuedAt", attempts,
+              last_attempt_at AS "lastAttemptAt", retry_after AS "retryAfter",
+              cleanup_reason AS "cleanupReason", uncertain_since AS "uncertainSince",
+              (cleanup_started_at > NOW()-INTERVAL '10 minutes') AS "cleanupInProgress" FROM pending_cloudinary_image_deletions
+       WHERE ($2::boolean = FALSE OR retry_after IS NULL OR retry_after <= NOW())
+       ORDER BY queued_at ASC LIMIT $1`,
+      [safeLimit, readyOnly],
+    );
+    return result.rows;
+  }
+
+  async completeCloudinaryImageDeletion(publicId) {
+    await this.pool.query("DELETE FROM pending_cloudinary_image_deletions WHERE provider_public_id=$1", [publicId]);
+  }
+
+  async recordCloudinaryImageDeletionFailure(publicId) {
+    await this.pool.query(
+      "UPDATE pending_cloudinary_image_deletions SET attempts=attempts+1, last_attempt_at=NOW() WHERE provider_public_id=$1",
+      [publicId],
+    );
+  }
+
+  async countPendingCloudinaryImageDeletions() {
+    const result = await this.pool.query("SELECT COUNT(*)::int AS count FROM pending_cloudinary_image_deletions");
+    return result.rows[0].count;
+  }
+
+  async countActiveCloudinaryImageUploadReservations() {
+    const result = await this.pool.query("SELECT COUNT(*)::int AS count FROM cloudinary_image_upload_reservations WHERE expires_at>NOW()");
+    return result.rows[0].count;
+  }
+
+  async getCloudinaryCleanupStatus() {
+    const [queuedCount, expiredReservations, pending, eligible, reservations, next, uncertain] = await Promise.all([
+      this.countPendingCloudinaryImageDeletions(),
+      this.pool.query("SELECT COUNT(*)::int AS count FROM cloudinary_image_upload_reservations WHERE expires_at<=NOW()"),
+      this.getPendingCloudinaryImageDeletions(100),
+      this.countCloudinaryCleanupCandidates(),
+      this.pool.query("SELECT COUNT(*)::int AS count FROM cloudinary_image_upload_reservations WHERE expires_at>NOW()"),
+      this.pool.query(`SELECT MIN(ready_at) AS "nextEligibleAt" FROM (
+        SELECT GREATEST(COALESCE(retry_after, queued_at),
+          COALESCE(cleanup_started_at + INTERVAL '10 minutes', '-infinity'::timestamptz)) AS ready_at
+        FROM pending_cloudinary_image_deletions
+        UNION ALL SELECT expires_at AS ready_at FROM cloudinary_image_upload_reservations
+      ) pending WHERE ready_at>NOW()`),
+      this.pool.query(`SELECT COUNT(*)::int AS count, MIN(created_at) AS "oldestSince" FROM (
+        SELECT provider_public_id, MIN(created_at) AS created_at FROM (
+          SELECT provider_public_id, COALESCE(uncertain_since, queued_at) AS created_at
+          FROM pending_cloudinary_image_deletions WHERE cleanup_reason='uncertain_upload'
+          UNION ALL
+          SELECT provider_public_id, created_at FROM cloudinary_image_upload_reservations WHERE expires_at<=NOW()
+        ) upload_work GROUP BY provider_public_id
+      ) unresolved_uploads`),
+    ]);
+    const expiredReservationCount = expiredReservations.rows[0].count;
+    return { count: queuedCount + expiredReservationCount, queuedCount, expiredReservations: expiredReservationCount, pending,
+      eligibleCount: eligible, activeReservations: reservations.rows[0].count, nextEligibleAt: next.rows[0].nextEligibleAt,
+      uncertainUploads: uncertain.rows[0].count, oldestUncertainUploadAt: uncertain.rows[0].oldestSince };
+  }
+
+  async hasCloudinaryImageReference(publicId) {
+    const result = await this.pool.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 LIMIT 1", [publicId]);
+    return result.rowCount > 0;
+  }
+
+  async withCloudinaryCleanupLock(callback) {
+    const client = await this.pool.connect();
+    let locked = false;
+    try {
+      const result = await client.query("SELECT pg_try_advisory_lock(hashtext($1)) AS locked", ["daspar:cloudinary-cleanup-worker"]);
+      locked = result.rows[0]?.locked === true;
+      if (!locked) return { skipped: true };
+      return await callback();
+    } finally {
+      if (locked) await client.query("SELECT pg_advisory_unlock(hashtext($1))", ["daspar:cloudinary-cleanup-worker"]).catch(() => {});
+      client.release();
+    }
+  }
+
+  async withCloudinaryPublicIdLock(publicId, callback) {
+    const client = await this.pool.connect();
+    let locked = false;
+    try {
+      const key = `daspar:cloudinary:${publicId}`;
+      await client.query("SELECT pg_advisory_lock(hashtext($1))", [key]);
+      locked = true;
+      const referenced = await client.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 LIMIT 1", [publicId]);
+      if (referenced.rowCount) {
+        await client.query("BEGIN");
+        try {
+          await client.query("DELETE FROM cloudinary_image_upload_reservations WHERE provider_public_id=$1 AND expires_at<=NOW()", [publicId]);
+          await client.query("DELETE FROM pending_cloudinary_image_deletions WHERE provider_public_id=$1", [publicId]);
+          await client.query("COMMIT");
+        } catch (error) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw error;
+        }
+        return { referenced: true };
+      }
+      const reservation = await client.query(`SELECT expires_at>NOW() AS active FROM cloudinary_image_upload_reservations
+        WHERE provider_public_id=$1 FOR UPDATE`, [publicId]);
+      if (reservation.rowCount && reservation.rows[0].active) return { reserved: true };
+      if (reservation.rowCount) {
+        await client.query("BEGIN");
+        try {
+          await client.query("DELETE FROM cloudinary_image_upload_reservations WHERE provider_public_id=$1 AND expires_at<=NOW()", [publicId]);
+          await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason, uncertain_since)
+            VALUES($1, 'uncertain_upload', NOW()) ON CONFLICT(provider_public_id) DO UPDATE
+            SET cleanup_reason='uncertain_upload', uncertain_since=COALESCE(pending_cloudinary_image_deletions.uncertain_since, NOW())`, [publicId]);
+          await client.query("COMMIT");
+        } catch (error) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw error;
+        }
+      }
+      return await callback(client);
+    } finally {
+      if (locked) await client.query("SELECT pg_advisory_unlock(hashtext($1))", [`daspar:cloudinary:${publicId}`]).catch(() => {});
+      client.release();
+    }
+  }
+
+  async addProductImage(id, { assetUrl, providerPublicId }) {
+    return this.addProductImages(id, [{ assetUrl, providerPublicId }]);
+  }
+
+  async addProductImages(id, assets, { reservationToken = null } = {}) {
+    return this.transaction(async (client) => {
+      const locked = await client.query("SELECT images FROM products WHERE id=$1 FOR UPDATE", [id]);
+      if (locked.rowCount === 0) return null;
+      for (const publicId of [...new Set(assets.map((asset) => asset.providerPublicId))].sort()) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${publicId}`]);
+        if (reservationToken) {
+          const reservation = await client.query(`SELECT 1 FROM cloudinary_image_upload_reservations
+            WHERE provider_public_id=$1 AND reservation_token=$2 AND product_id=$3 AND expires_at>NOW() FOR UPDATE`, [publicId, reservationToken, id]);
+          if (!reservation.rowCount) throw new Error("The image upload reservation expired or is no longer owned by this request.");
+        }
+        const shared = await client.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 AND product_id<>$2 LIMIT 1", [publicId, id]);
+        if (shared.rowCount) throw new Error("Cloudinary public ID is already attached to another product.");
+      }
+      const images = Array.isArray(locked.rows[0].images) ? locked.rows[0].images : [];
+      for (const asset of assets) {
+        if (!images.includes(asset.assetUrl)) images.push(asset.assetUrl);
+        await client.query(
+          `INSERT INTO product_image_assets(id, product_id, asset_url, provider, provider_public_id)
+           VALUES($1, $2, $3, 'cloudinary', $4) ON CONFLICT(product_id, provider_public_id) DO NOTHING`,
+          [crypto.randomUUID(), id, asset.assetUrl, asset.providerPublicId],
+        );
+      }
+      await client.query("UPDATE products SET images=$2::jsonb, updated_at=NOW() WHERE id=$1", [id, JSON.stringify(images)]);
+      const publicIds = assets.map((asset) => asset.providerPublicId).filter((publicId) => typeof publicId === "string" && publicId.length > 0);
+      if (publicIds.length > 0) {
+        await client.query("DELETE FROM pending_cloudinary_image_deletions WHERE provider_public_id=ANY($1::text[])", [publicIds]);
+        if (reservationToken) await client.query("DELETE FROM cloudinary_image_upload_reservations WHERE provider_public_id=ANY($1::text[]) AND reservation_token=$2", [publicIds, reservationToken]);
+      }
+      return this.getProductById(id, client);
+    });
+  }
+
+  async getUploadedImageAssets(productId) {
+    const result = await this.pool.query("SELECT provider_public_id AS \"providerPublicId\" FROM product_image_assets WHERE product_id=$1", [productId]);
+    return result.rows;
+  }
+
+  async replaceProductImages(id, assets, { reservationToken = null } = {}) {
+    return this.transaction(async (client) => {
+      const product = await client.query("SELECT images FROM products WHERE id=$1 FOR UPDATE", [id]);
+      if (!product.rowCount) return null;
+      const old = await client.query("SELECT provider_public_id FROM product_image_assets WHERE product_id=$1", [id]);
+      const allIds = [...new Set([...old.rows.map((row) => row.provider_public_id), ...assets.map((asset) => asset.providerPublicId)])].sort();
+      for (const publicId of allIds) await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${publicId}`]);
+      if (reservationToken) {
+        for (const asset of assets) {
+          const reservation = await client.query(`SELECT 1 FROM cloudinary_image_upload_reservations
+            WHERE provider_public_id=$1 AND reservation_token=$2 AND product_id=$3 AND expires_at>NOW() FOR UPDATE`, [asset.providerPublicId, reservationToken, id]);
+          if (!reservation.rowCount) throw new Error("The image upload reservation expired or is no longer owned by this request.");
+        }
+      }
+      for (const asset of assets) {
+        const shared = await client.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 AND product_id<>$2 LIMIT 1", [asset.providerPublicId, id]);
+        if (shared.rowCount) throw new Error("Cloudinary public ID is already attached to another product.");
+      }
+      const incomingIds = new Set(assets.map((asset) => asset.providerPublicId));
+      for (const { provider_public_id: publicId } of old.rows) {
+        if (incomingIds.has(publicId)) continue;
+        const other = await client.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 AND product_id<>$2 LIMIT 1", [publicId, id]);
+        if (!other.rowCount) await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason)
+          VALUES($1, 'deletion') ON CONFLICT(provider_public_id) DO NOTHING`, [publicId]);
+      }
+      await client.query("DELETE FROM product_image_assets WHERE product_id=$1", [id]);
+      const images = assets.map((asset) => asset.assetUrl);
+      for (const asset of assets) await client.query(`INSERT INTO product_image_assets(id, product_id, asset_url, provider, provider_public_id)
+        VALUES($1,$2,$3,'cloudinary',$4)`, [crypto.randomUUID(), id, asset.assetUrl, asset.providerPublicId]);
+      await client.query("UPDATE products SET images=$2::jsonb,updated_at=NOW() WHERE id=$1", [id, JSON.stringify(images)]);
+      if (assets.length) {
+        await client.query("DELETE FROM pending_cloudinary_image_deletions WHERE provider_public_id=ANY($1::text[])", [assets.map((asset) => asset.providerPublicId)]);
+        if (reservationToken) await client.query("DELETE FROM cloudinary_image_upload_reservations WHERE provider_public_id=ANY($1::text[]) AND reservation_token=$2", [assets.map((asset) => asset.providerPublicId), reservationToken]);
+      }
+      return this.getProductById(id, client);
+    });
+  }
+
+  async removeProductImage(id, assetUrl) {
+    return this.transaction(async (client) => {
+      const product = await client.query("SELECT images FROM products WHERE id=$1 FOR UPDATE", [id]);
+      if (!product.rowCount) return null;
+      const asset = await client.query("SELECT provider_public_id FROM product_image_assets WHERE product_id=$1 AND asset_url=$2 FOR UPDATE", [id, assetUrl]);
+      const images = (Array.isArray(product.rows[0].images) ? product.rows[0].images : []).filter((url) => url !== assetUrl);
+      if (asset.rowCount) {
+        const publicId = asset.rows[0].provider_public_id;
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`daspar:cloudinary:${publicId}`]);
+        await client.query("DELETE FROM product_image_assets WHERE product_id=$1 AND asset_url=$2", [id, assetUrl]);
+        const shared = await client.query("SELECT 1 FROM product_image_assets WHERE provider_public_id=$1 LIMIT 1", [publicId]);
+        if (!shared.rowCount) await client.query(`INSERT INTO pending_cloudinary_image_deletions(provider_public_id, cleanup_reason)
+          VALUES($1, 'deletion') ON CONFLICT(provider_public_id) DO NOTHING`, [publicId]);
+      }
+      await client.query("UPDATE products SET images=$2::jsonb,updated_at=NOW() WHERE id=$1", [id, JSON.stringify(images)]);
+      return this.getProductById(id, client);
+    });
+  }
+
+  async getProductImageAssets(productId) {
+    const result = await this.pool.query(`SELECT asset_url AS "assetUrl", provider, provider_public_id AS "providerPublicId"
+      FROM product_image_assets WHERE product_id=$1 ORDER BY created_at,id`, [productId]);
+    const product = await this.getProductById(productId);
     if (!product) return null;
-
-    if (!product.images.includes(filename)) {
-      product.images.push(filename);
-      product.updatedAt = new Date().toISOString();
-      await this.save();
-    }
-    return product;
+    const byUrl = new Map(result.rows.map((asset) => [asset.assetUrl, asset]));
+    return product.images.map((assetUrl, index) => ({ assetUrl, ...(byUrl.get(assetUrl) || { provider: "legacy", providerPublicId: null }), primary: index === 0 }));
   }
 
-  // Admin & Sessions
-  isSetupCompleted() {
-    return Boolean(this.data.setupCompleted);
+  async getAdminByEmail(email) {
+    const normalized = String(email || "").trim().toLowerCase();
+    const result = await this.pool.query(
+      `SELECT id, email, salt, password_hash AS "passwordHash", role FROM admins WHERE LOWER(email)=$1`, [normalized],
+    );
+    return result.rows[0] || null;
   }
 
-  getAdminByEmail(email) {
-    const normalized = (email || "").trim().toLowerCase();
-    return this.data.admins.find((a) => a.email.toLowerCase() === normalized) || null;
+  async getAdminById(id) {
+    const result = await this.pool.query(`SELECT id, email, role FROM admins WHERE id=$1`, [id]);
+    return result.rows[0] || null;
   }
 
-  getAdminProfile(email) {
-    const admin = this.getAdminByEmail(email);
-    if (!admin) return null;
-    return {
-      email: admin.email,
-      name: admin.name || "Administrator",
-      recoveryKey: admin.recoveryKey || null,
-      createdAt: admin.createdAt,
-    };
+  async getSetupStatus() {
+    return this.transaction(async (client) => {
+      const state = await client.query("SELECT setup_completed_at FROM admin_setup_state WHERE singleton=TRUE FOR UPDATE");
+      if (state.rowCount === 0) throw new Error("Administrator setup state has not been initialized.");
+      const admins = await client.query("SELECT 1 FROM admins LIMIT 1");
+      if (admins.rowCount > 0 && !state.rows[0].setup_completed_at) {
+        await client.query("UPDATE admin_setup_state SET setup_completed_at=NOW() WHERE singleton=TRUE");
+        return { setupComplete: true };
+      }
+      return { setupComplete: Boolean(state.rows[0].setup_completed_at) };
+    });
   }
 
-  async completeSetup({ email, password, name }) {
-    if (this.data.setupCompleted) {
-      throw new Error("Setup has already been completed. Please sign in to your dashboard.");
+  async createInitialAdmin({ email, password }) {
+    const normalized = String(email || "").trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) throw new Error("A valid administrator email is required.");
+    if (typeof password !== "string" || password.length < 12 || password.length > 128) {
+      throw new Error("The administrator password must contain 12 to 128 characters.");
     }
-
-    const cleanEmail = (email || "").trim().toLowerCase();
-    const cleanName = (name || "DASPAR Administrator").trim();
-
-    if (!cleanEmail || !cleanEmail.includes("@")) {
-      throw new Error("A valid email address is required.");
-    }
-    if (!password || password.length < 8) {
-      throw new Error("Password must be at least 8 characters long.");
-    }
-
     const salt = generateSalt();
     const passwordHash = hashPassword(password, salt);
-    const recoveryKey = generateRecoveryKey();
-
-    let admin = this.data.admins[0];
-    if (admin) {
-      admin.name = cleanName;
-      admin.email = cleanEmail;
-      admin.salt = salt;
-      admin.passwordHash = passwordHash;
-      admin.recoveryKey = recoveryKey;
-      admin.isPersonalized = true;
-      admin.updatedAt = new Date().toISOString();
-    } else {
-      admin = {
-        id: "admin-primary",
-        name: cleanName,
-        email: cleanEmail,
-        salt,
-        passwordHash,
-        recoveryKey,
-        role: "admin",
-        createdAt: new Date().toISOString(),
-        isPersonalized: true,
-      };
-      this.data.admins.push(admin);
-    }
-
-    this.data.setupCompleted = true;
-    this.data.sessions = [];
-    await this.save();
-
-    await this.logAudit({
-      adminEmail: cleanEmail,
-      action: "ADMIN_SETUP_COMPLETED",
-      details: "Initial personalized administrator setup completed.",
+    const recoveryKey = makeRecoveryKey();
+    return this.transaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["daspar:initial-admin"]);
+      const state = await client.query("SELECT setup_completed_at FROM admin_setup_state WHERE singleton=TRUE FOR UPDATE");
+      if (state.rowCount === 0) throw new Error("Administrator setup state has not been initialized.");
+      const count = await client.query("SELECT COUNT(*)::int AS count FROM admins");
+      if (state.rows[0].setup_completed_at || count.rows[0].count !== 0) {
+        if (!state.rows[0].setup_completed_at && count.rows[0].count !== 0) {
+          await client.query("UPDATE admin_setup_state SET setup_completed_at=NOW() WHERE singleton=TRUE");
+        }
+        throw new Error("Administrator setup is permanently locked after the first account is created.");
+      }
+      const result = await client.query(
+        `INSERT INTO admins(id, email, salt, password_hash) VALUES($1, $2, $3, $4)
+         RETURNING id, email, role`,
+        [crypto.randomUUID(), normalized, salt, passwordHash],
+      );
+      await client.query(
+        `UPDATE admin_setup_state SET setup_completed_at=NOW(), recovery_key_hash=$1, recovery_key_ciphertext=$2 WHERE singleton=TRUE`,
+        [hashToken(recoveryKey), encryptRecoveryKey(recoveryKey)],
+      );
+      return { ...result.rows[0], recoveryKey };
     });
-
-    return { email: cleanEmail, name: cleanName, recoveryKey };
   }
 
-  async unlockSetup() {
-    this.data.setupCompleted = false;
-    await this.save();
-    return true;
+  async getRecoveryKeyForAdmin(adminId) {
+    const result = await this.pool.query(
+      `SELECT s.recovery_key_ciphertext FROM admin_setup_state s JOIN admins a ON a.id=$1 WHERE s.singleton=TRUE`, [adminId],
+    );
+    if (result.rowCount === 0 || !result.rows[0].recovery_key_ciphertext) return null;
+    return decryptRecoveryKey(result.rows[0].recovery_key_ciphertext);
   }
 
-  async resetPasswordWithRecoveryKey({ email, recoveryKey, newPassword }) {
-    const cleanEmail = (email || "").trim().toLowerCase();
-    const cleanKey = (recoveryKey || "").trim().toUpperCase();
+  async rotateRecoveryKey(adminId, currentPassword) {
+    const recoveryKey = makeRecoveryKey();
+    return this.transaction(async (client) => {
+      const admin = await client.query("SELECT salt,password_hash FROM admins WHERE id=$1 FOR UPDATE", [adminId]);
+      if (admin.rowCount === 0 || !verifyPassword(currentPassword, admin.rows[0]?.salt, admin.rows[0]?.password_hash)) return null;
+      await client.query("SELECT singleton FROM admin_setup_state WHERE singleton=TRUE FOR UPDATE");
+      await client.query(
+        "UPDATE admin_setup_state SET recovery_key_hash=$1,recovery_key_ciphertext=$2 WHERE singleton=TRUE",
+        [hashToken(recoveryKey), encryptRecoveryKey(recoveryKey)],
+      );
+      return recoveryKey;
+    });
+  }
 
-    const admin = this.getAdminByEmail(cleanEmail);
-    if (!admin || !admin.recoveryKey || admin.recoveryKey.trim().toUpperCase() !== cleanKey) {
-      throw new Error("Invalid recovery key or email address.");
+  async resetAdminPasswordWithRecoveryKey({ email, recoveryKey, password }) {
+    if (typeof password !== "string" || password.length < 12 || password.length > 128) {
+      throw new Error("The new password must contain 12 to 128 characters.");
     }
-
-    if (!newPassword || newPassword.length < 8) {
-      throw new Error("New password must be at least 8 characters long.");
-    }
-
+    const normalizedEmail = String(email || "").trim().toLowerCase();
+    const newRecoveryKey = makeRecoveryKey();
     const salt = generateSalt();
-    const passwordHash = hashPassword(newPassword, salt);
-    const newRecoveryKey = generateRecoveryKey();
-
-    admin.salt = salt;
-    admin.passwordHash = passwordHash;
-    admin.recoveryKey = newRecoveryKey;
-    admin.updatedAt = new Date().toISOString();
-
-    this.data.sessions = [];
-    await this.save();
-
-    await this.logAudit({
-      adminEmail: cleanEmail,
-      action: "RECOVERY_KEY_PASSWORD_RESET",
-      details: "Administrator password reset via Emergency Recovery Key.",
+    const passwordHash = hashPassword(password, salt);
+    return this.transaction(async (client) => {
+      const admin = await client.query("SELECT id,email FROM admins WHERE LOWER(email)=$1 FOR UPDATE", [normalizedEmail]);
+      if (admin.rowCount === 0) return null;
+      const state = await client.query("SELECT recovery_key_hash FROM admin_setup_state WHERE singleton=TRUE FOR UPDATE");
+      if (state.rowCount === 0 || !matchesRecoveryKey(recoveryKey, state.rows[0]?.recovery_key_hash)) return null;
+      const adminId = admin.rows[0].id;
+      await client.query("UPDATE admins SET salt=$2,password_hash=$3,updated_at=NOW() WHERE id=$1", [adminId, salt, passwordHash]);
+      await client.query("DELETE FROM sessions WHERE admin_id=$1", [adminId]);
+      await client.query(
+        "UPDATE admin_setup_state SET recovery_key_hash=$1,recovery_key_ciphertext=$2 WHERE singleton=TRUE",
+        [hashToken(newRecoveryKey), encryptRecoveryKey(newRecoveryKey)],
+      );
+      return { id: adminId, email: admin.rows[0].email, recoveryKey: newRecoveryKey };
     });
-
-    return { email: cleanEmail, newRecoveryKey };
   }
 
-  async updateAccount({ adminEmail, currentPassword, newEmail, newPassword }) {
-    const admin = this.getAdminByEmail(adminEmail);
-    if (!admin) {
-      throw new Error("Administrator account not found.");
-    }
-
-    if (!verifyPassword(currentPassword, admin.salt, admin.passwordHash)) {
-      throw new Error("Current password is incorrect.");
-    }
-
-    if (newPassword) {
-      if (newPassword.length < 8) {
-        throw new Error("New password must be at least 8 characters long.");
-      }
-      admin.salt = generateSalt();
-      admin.passwordHash = hashPassword(newPassword, admin.salt);
-    }
-
-    if (newEmail) {
-      const cleanEmail = newEmail.trim().toLowerCase();
-      if (!cleanEmail.includes("@")) {
-        throw new Error("A valid email address is required.");
-      }
-      admin.email = cleanEmail;
-    }
-
-    admin.updatedAt = new Date().toISOString();
-    await this.save();
-
-    await this.logAudit({
-      adminEmail: admin.email,
-      action: "ADMIN_ACCOUNT_UPDATED",
-      details: "Administrator updated account details from dashboard.",
-    });
-
-    return { email: admin.email, name: admin.name || "Administrator" };
-  }
-
-
-  async createSession(adminEmail, ttlHours = 24) {
+  async createSession(adminId, ttlHours = config.sessionTtlHours) {
     const token = generateSessionToken();
-    const expiresAt = Date.now() + ttlHours * 60 * 60 * 1000;
-    const session = {
-      token,
-      adminEmail,
-      createdAt: new Date().toISOString(),
-      expiresAt,
-    };
-
-    this.data.sessions.push(session);
-    await this.save();
-    return session;
+    const tokenHash = hashToken(token);
+    const result = await this.pool.query(
+      `INSERT INTO sessions(token_hash, admin_id, expires_at)
+       VALUES($1, $2, NOW() + ($3::int * INTERVAL '1 hour'))
+       RETURNING created_at AS "createdAt", expires_at AS "expiresAt"`,
+      [tokenHash, adminId, ttlHours],
+    );
+    return { token, createdAt: mapDate(result.rows[0].createdAt), expiresAt: mapDate(result.rows[0].expiresAt) };
   }
 
-  getSession(token) {
-    if (!token) return null;
-    const session = this.data.sessions.find((s) => s.token === token);
-    if (!session) return null;
-
-    if (session.expiresAt <= Date.now()) {
-      this.deleteSession(token).catch(() => {});
-      return null;
-    }
-
-    return session;
+  async getSession(token) {
+    if (typeof token !== "string" || token.length < 32 || token.length > 256) return null;
+    const result = await this.pool.query(
+      `SELECT s.token_hash, s.admin_id AS "adminId", a.email AS "adminEmail", a.role,
+              s.created_at AS "createdAt", s.expires_at AS "expiresAt"
+       FROM sessions s JOIN admins a ON a.id=s.admin_id
+       WHERE s.token_hash=$1 AND s.expires_at > NOW()`, [hashToken(token)],
+    );
+    return result.rows[0] ? { ...result.rows[0], createdAt: mapDate(result.rows[0].createdAt), expiresAt: mapDate(result.rows[0].expiresAt) } : null;
   }
 
   async deleteSession(token) {
-    const index = this.data.sessions.findIndex((s) => s.token === token);
-    if (index !== -1) {
-      this.data.sessions.splice(index, 1);
-      await this.save();
+    if (typeof token !== "string" || token.length < 32 || token.length > 256) return false;
+    const result = await this.pool.query("DELETE FROM sessions WHERE token_hash=$1", [hashToken(token)]);
+    return result.rowCount > 0;
+  }
+
+  async deleteAdminSessions(adminId) {
+    const result = await this.pool.query("DELETE FROM sessions WHERE admin_id=$1", [adminId]);
+    return result.rowCount;
+  }
+
+  async changeAdminPassword(adminId, currentPassword, newPassword) {
+    if (typeof newPassword !== "string" || newPassword.length < 12 || newPassword.length > 128) {
+      throw new Error("The new password must contain 12 to 128 characters.");
+    }
+    return this.transaction(async (client) => {
+      const result = await client.query("SELECT salt, password_hash FROM admins WHERE id=$1 FOR UPDATE", [adminId]);
+      if (result.rowCount === 0) return false;
+      if (!verifyPassword(currentPassword, result.rows[0].salt, result.rows[0].password_hash)) return false;
+      const salt = generateSalt();
+      const passwordHash = hashPassword(newPassword, salt);
+      await client.query("UPDATE admins SET salt=$2, password_hash=$3, updated_at=NOW() WHERE id=$1", [adminId, salt, passwordHash]);
+      await client.query("DELETE FROM sessions WHERE admin_id=$1", [adminId]);
       return true;
-    }
-    return false;
+    });
   }
 
-  // Contact inquiries
+  async setAdminPassword(adminId, password) {
+    if (typeof password !== "string" || password.length < 12 || password.length > 128) {
+      throw new Error("The administrator password must contain 12 to 128 characters.");
+    }
+    const salt = generateSalt();
+    const passwordHash = hashPassword(password, salt);
+    return this.transaction(async (client) => {
+      const result = await client.query("UPDATE admins SET salt=$2, password_hash=$3, updated_at=NOW() WHERE id=$1 RETURNING email", [adminId, salt, passwordHash]);
+      if (result.rowCount === 0) return false;
+      await client.query("DELETE FROM sessions WHERE admin_id=$1", [adminId]);
+      return result.rows[0].email;
+    });
+  }
+
+  async updateAdminEmail(adminId, email) {
+    const normalized = String(email || "").trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) throw new Error("A valid email address is required.");
+    return this.transaction(async (client) => {
+      const result = await client.query("UPDATE admins SET email=$2, updated_at=NOW() WHERE id=$1 RETURNING id, email, role", [adminId, normalized]);
+      if (result.rowCount === 0) return null;
+      await client.query("DELETE FROM sessions WHERE admin_id=$1", [adminId]);
+      return result.rows[0];
+    });
+  }
+
+  async createPasswordResetToken(email, token, ttlMinutes = 30) {
+    const admin = await this.getAdminByEmail(email);
+    if (!admin) return null;
+    const tokenHash = hashToken(token);
+    await this.transaction(async (client) => {
+      await client.query("DELETE FROM password_reset_tokens WHERE admin_id=$1", [admin.id]);
+      await client.query(
+        `INSERT INTO password_reset_tokens(token_hash, admin_id, expires_at)
+         VALUES($1, $2, NOW() + ($3::int * INTERVAL '1 minute'))`,
+        [tokenHash, admin.id, ttlMinutes],
+      );
+    });
+    return { id: admin.id, email: admin.email };
+  }
+
+  async deletePasswordResetToken(token) {
+    if (typeof token !== "string" || token.length < 32 || token.length > 256) return false;
+    const result = await this.pool.query("DELETE FROM password_reset_tokens WHERE token_hash=$1", [hashToken(token)]);
+    return result.rowCount > 0;
+  }
+
+  async consumePasswordReset(token, password) {
+    if (typeof token !== "string" || token.length < 32 || token.length > 256) return false;
+    if (typeof password !== "string" || password.length < 12 || password.length > 128) {
+      throw new Error("The new password must contain 12 to 128 characters.");
+    }
+    const salt = generateSalt();
+    const passwordHash = hashPassword(password, salt);
+    return this.transaction(async (client) => {
+      const reset = await client.query(
+        `SELECT admin_id FROM password_reset_tokens
+         WHERE token_hash=$1 AND used_at IS NULL AND expires_at > NOW() FOR UPDATE`, [hashToken(token)],
+      );
+      if (reset.rowCount === 0) return false;
+      const adminId = reset.rows[0].admin_id;
+      await client.query("UPDATE admins SET salt=$2, password_hash=$3, updated_at=NOW() WHERE id=$1", [adminId, salt, passwordHash]);
+      await client.query("DELETE FROM sessions WHERE admin_id=$1", [adminId]);
+      await client.query("UPDATE password_reset_tokens SET used_at=NOW() WHERE token_hash=$1", [hashToken(token)]);
+      return true;
+    });
+  }
+
   async addContactInquiry({ name, email, subject, message }) {
-    const inquiry = {
-      id: `inquiry-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-      name: (name || "").trim(),
-      email: (email || "").trim().toLowerCase(),
-      subject: (subject || "").trim(),
-      message: (message || "").trim(),
-      createdAt: new Date().toISOString(),
-    };
-
-    this.data.contactInquiries.unshift(inquiry);
-    await this.save();
-    return inquiry;
+    const result = await this.pool.query(
+      `INSERT INTO contact_inquiries(id, name, email, subject, message)
+       VALUES($1, $2, $3, $4, $5)
+       RETURNING id, name, email, subject, message, created_at AS "createdAt"`,
+      [crypto.randomUUID(), name.trim(), email.trim().toLowerCase(), subject.trim(), message.trim()],
+    );
+    return { ...result.rows[0], createdAt: mapDate(result.rows[0].createdAt) };
   }
 
-  getContactInquiries() {
-    return [...this.data.contactInquiries];
+  async getContactInquiries({ limit = 200 } = {}) {
+    const result = await this.pool.query(
+      `SELECT id, name, email, subject, message, created_at AS "createdAt"
+       FROM contact_inquiries ORDER BY created_at DESC LIMIT $1`, [Math.max(1, Math.min(Number(limit) || 200, 500))],
+    );
+    return result.rows.map((row) => ({ ...row, createdAt: mapDate(row.createdAt) }));
   }
 
-  // Audit logs
-  async logAudit({ adminEmail, action, productId, details = "" }) {
-    const log = {
-      id: `audit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-      adminEmail,
-      action,
-      productId: productId || null,
-      details,
-      timestamp: new Date().toISOString(),
-    };
-
-    this.data.auditLogs.unshift(log);
-    // Keep last 1000 logs
-    if (this.data.auditLogs.length > 1000) {
-      this.data.auditLogs = this.data.auditLogs.slice(0, 1000);
-    }
-    await this.save();
-    return log;
+  async logAudit({ adminId = null, adminEmail, action, productId = null, details = "" }) {
+    const result = await this.pool.query(
+      `INSERT INTO audit_logs(id, admin_id, admin_email, action, product_id, details)
+       VALUES($1, $2, $3, $4, $5, $6)
+       RETURNING id, admin_email AS "adminEmail", action, product_id AS "productId", details, created_at AS timestamp`,
+      [crypto.randomUUID(), adminId, String(adminEmail || "system"), String(action).slice(0, 80), productId, String(details).slice(0, 2000)],
+    );
+    return result.rows[0];
   }
 
-  getAuditLogs() {
-    return [...this.data.auditLogs];
+  async getAuditLogs({ limit = 200 } = {}) {
+    const result = await this.pool.query(
+      `SELECT id, admin_email AS "adminEmail", action, product_id AS "productId", details, created_at AS timestamp
+       FROM audit_logs ORDER BY created_at DESC LIMIT $1`, [Math.max(1, Math.min(Number(limit) || 200, 500))],
+    );
+    return result.rows.map((row) => ({ ...row, timestamp: mapDate(row.timestamp) }));
   }
 
-  // Dashboard Statistics
-  getStats() {
-    const totalProducts = this.data.products.length;
-    const inStock = this.data.products.filter((p) => p.availability === "in_stock").length;
-    const allImages = new Set(this.data.products.flatMap((p) => p.images || []));
-    return {
-      totalProducts,
-      inStock,
-      totalPhotos: allImages.size,
-    };
+  async getStats() {
+    const result = await this.pool.query(
+      `SELECT COUNT(*)::int AS "totalProducts",
+         COUNT(*) FILTER (WHERE availability='in_stock')::int AS "inStock",
+         (SELECT COUNT(DISTINCT image)::int FROM products p
+          CROSS JOIN LATERAL jsonb_array_elements_text(p.images) AS image) AS "totalPhotos"
+       FROM products`,
+    );
+    return result.rows[0];
+  }
+
+  async consumeRateLimit(key, maxHits, windowSeconds) {
+    const digest = crypto.createHash("sha256").update(String(key), "utf8").digest("hex");
+    return this.transaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`rate:${digest}`]);
+      await client.query("DELETE FROM rate_limit_events WHERE occurred_at < NOW() - ($1::int * INTERVAL '1 second')", [windowSeconds]);
+      const countResult = await client.query(
+        `SELECT COUNT(*)::int AS count,
+                GREATEST(1, CEIL(EXTRACT(EPOCH FROM (MIN(occurred_at) + ($2::int * INTERVAL '1 second') - NOW()))))::int AS retry_after
+         FROM rate_limit_events
+         WHERE bucket_hash=$1 AND occurred_at >= NOW() - ($2::int * INTERVAL '1 second')`, [digest, windowSeconds],
+      );
+      const count = countResult.rows[0].count;
+      if (count >= maxHits) return { allowed: false, remaining: 0, retryAfter: countResult.rows[0].retry_after || windowSeconds };
+      await client.query("INSERT INTO rate_limit_events(bucket_hash) VALUES($1)", [digest]);
+      return { allowed: true, remaining: maxHits - count - 1, retryAfter: 0 };
+    });
+  }
+
+  async ping() {
+    const result = await this.pool.query("SELECT 1 AS ready");
+    return result.rows[0]?.ready === 1;
   }
 }
 
 export const db = new Database();
+export { hashToken };
