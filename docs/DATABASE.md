@@ -1,0 +1,63 @@
+# Database
+
+## PostgreSQL and startup
+
+The full-stack application requires PostgreSQL through `DATABASE_URL`. `Database.init()` verifies connectivity, applies migrations from `server/db/migrations/`, then seeds the initial catalogue. Each migration runs in its own transaction while holding a PostgreSQL advisory transaction lock. Applied versions are recorded in `schema_migrations`; the runner skips recorded versions and does not rewrite applied migration files.
+
+The catalogue seed comes from `client/src/data/products.js` and is recorded in `catalog_seed_runs` under a stable seed key. The current source contains 30 products and 10 categories. Inserts are conflict-safe and run only once, so later administrator edits are not replaced at restart.
+
+## Tables and relationships
+
+| Table | Purpose and relationships |
+| --- | --- |
+| `schema_migrations` | Applied migration version and timestamp. |
+| `categories` | Stable category IDs, labels, groups, and display ordering. |
+| `products` | Product details, JSONB specifications and image URLs, availability, timestamps; `category_id` references `categories.id` with update cascade and delete restriction. |
+| `admins` | Administrator identity, salt, scrypt password hash, and fixed `admin` role. Email has a case-insensitive unique index. |
+| `admin_setup_state` | Singleton permanent first-setup timestamp and recovery-key verifier/encrypted copy. A check constraint keeps the verifier and ciphertext paired. |
+| `sessions` | HMAC-hashed opaque session token, expiry, and administrator reference; deleting an admin cascades to sessions. |
+| `password_reset_tokens` | Hashed one-time token, expiry/use state, and administrator reference; deleting an admin cascades to tokens. |
+| `contact_inquiries` | Customer name, email, subject, message, and creation time. |
+| `product_image_assets` | Provider URL and ID metadata linked to a product; deleting a product cascades to asset metadata. |
+| `pending_cloudinary_image_deletions` | Durable deletion/uncertain-upload cleanup queue with attempts, backoff, reason, and timestamps. |
+| `cloudinary_image_upload_reservations` | Temporary provider-ID reservation for an upload and product; reservation expiry permits cleanup recovery. |
+| `audit_logs` | Administrator action, email, optional product ID, details, and timestamp. |
+| `rate_limit_events` | Hashed rate-limit bucket and event time used by database-backed request limits. |
+| `catalog_seed_runs` | Idempotency record and counts for initial catalogue seeding. |
+
+The JSONB `products.images` array is the ordered public image URL list. `product_image_assets` adds provider IDs for managed Cloudinary assets; legacy/static image URLs may have no corresponding provider row. The first array item is treated as the primary image by the admin UI.
+
+## Migration history
+
+| Version | File | Effect |
+| --- | --- | --- |
+| 001 | `001_initial_schema.sql` | Core catalogue, admin, session, password reset, inquiry, image asset, audit, rate-limit, seed-run tables and indexes. |
+| 002 | `002_one_time_owner_setup_and_recovery_key.sql` | Singleton setup lock and recovery-key hash/ciphertext state. |
+| 003 | `003_cloudinary_image_cleanup.sql` | Initial durable Cloudinary deletion queue. |
+| 004 | `004_cloudinary_upload_reservations.sql` | Upload reservations and cleanup retry/started timestamps. |
+| 005 | `005_cloudinary_uncertain_upload_cleanup.sql` | Cleanup reason, uncertain-upload timestamp, constraint, and partial index. |
+| 006 | `006_legacy_cloudinary_cleanup_uncertain.sql` | Reclassifies older ambiguous queue rows as uncertain uploads while preserving their history. |
+| 007 | `007_uncertain_cloudinary_cleanup_default.sql` | Locks and reclassifies remaining legacy rows, then defaults new queue rows to `uncertain_upload` unless code states otherwise. |
+
+Migration `007` deliberately preserves queue retry metadata. Migration tests require the local isolated database `daspar_test_isolated` at `127.0.0.1:5432` and verify migration history before running. Never run that test against another database.
+
+## Transactions and operational behavior
+
+- Product writes and image association/cleanup queue updates use transactions and parameterized SQL.
+- First administrator creation is guarded by a transaction-scoped advisory lock and a permanent singleton state row.
+- Password/email changes and password recovery revoke active sessions. Emergency recovery rotates the recovery key in the same transaction.
+- Cloudinary operations coordinate using advisory locks and durable reservations so cleanup does not delete assets still referenced by a product or an in-progress upload.
+- Rate limits are recorded in PostgreSQL and fail closed with `503` if request-protection storage is unavailable.
+- No automatic data-retention purge is implemented for inquiries or audit logs in the inspected repository.
+
+## Applying migrations
+
+The normal server startup runs migrations automatically. For a deliberate operator-managed migration, use:
+
+```bash
+npm run db:migrate
+```
+
+The command uses the configured `DATABASE_URL`; verify that target independently first. Migration SQL is part of the application history and should be extended with a new numbered file rather than edited after use.
+
+See [Local setup](LOCAL_SETUP.md) for a disposable database and [Backups and restoration](BACKUPS_AND_RESTORATION.md) before any recovery operation.

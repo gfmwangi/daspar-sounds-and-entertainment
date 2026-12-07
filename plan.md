@@ -1,5 +1,7 @@
 # DASPAR backend and frontend completion plan
 
+> Historical implementation planning document. It is not a current deployment record or authorization for host, DNS, database, account, or backup changes. The approved deployment architecture is documented in [README.md](README.md) and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
 ## Goal and boundaries
 
 Continue from the latest GitHub `main` snapshot in an isolated, unpushed staging branch. Preserve the existing customer-site layout, blue-and-white theme, product imagery, catalogue, and navigation. Do not choose or configure Render/Railway, change DNS, or publish during this coding stage. Use portable PostgreSQL through a private `DATABASE_URL`, so a later provider can supply the same connection contract. Do not enable public administrator self-registration: provision the first owner privately and require a verified owner-only recovery path. Never remove production warnings from the live Pages deployment until the real backend is operating and tested.
@@ -23,7 +25,7 @@ Continue from the latest GitHub `main` snapshot in an isolated, unpushed staging
 - Before any administrator exists, `/admin/setup.html` is the only route to create the first owner account. Setup is locked atomically and permanently after successful completion; it cannot be reopened through the public UI.
 - First setup generates a high-entropy emergency recovery key. The application stores a one-way verifier plus encrypted copy, displays the key after setup, and makes it available only to an authenticated owner. Emergency recovery requires the owner email, the key, and a new matching password; successful recovery revokes all sessions and rotates the key.
 - Email reset links remain an optional second recovery route: each link is single-use and expires after 30 minutes; no success is claimed if the provider is not configured.
-- A signed-in admin can open the customer website and see a return-to-dashboard link only while the same-origin server confirms the admin session. The public customer footer has no Admin Portal entry. Center the existing copyright line.
+- A signed-in admin can open the customer website and see a return-to-dashboard link only while the Render API confirms the admin session across the approved GitHub Pages/Render relationship. The public customer footer has no Admin Portal entry. Center the existing copyright line.
 - Login and recovery copy must accurately describe enabled behavior. Password recovery must not claim to send or change anything unless its configured recovery service succeeds.
 - Valid live catalogue responses are authoritative even when the database returns an empty product/category array. Fall back to bundled catalogue data only when the API is unavailable or invalid.
 - Contact submissions confirm receipt only after the database acknowledges saving. A JSON API error must be shown without launching a draft or implying the inquiry was received; if no API service is reachable, explain that nothing was saved and open only a visitor-reviewed email draft.

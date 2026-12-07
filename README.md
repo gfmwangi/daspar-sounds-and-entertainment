@@ -2,11 +2,20 @@
 
 Responsive customer website and administrator workspace for DASPAR Sounds & Entertainment, built with HTML5, CSS3, vanilla JavaScript, Vite, and Node.js/Express.
 
-## Current status and important hosting distinction
+The customer experience presents DASPAR's electronics and public-address catalogue, services, delivery information, and contact options. The full-stack application adds a PostgreSQL-backed catalogue and owner-only administration tools.
 
-The public website is currently published on GitHub Pages at <https://gfmwangi.github.io/daspar-sounds-and-entertainment/>. GitHub Pages serves static files only; it does not run this Express API or PostgreSQL. Until the full-stack application is deployed to a Node.js host, the live Pages site cannot provide administrator authentication, database-backed product changes, saved inquiries, or backend image uploads. Do not present the Pages admin link as a secure working administrator system.
+## Approved hosting architecture
 
-The production-readiness changes are kept on a separate feature branch and are not deployed. The live GitHub Pages site remains unchanged until the owner approves a cutover. The production website should be served by the Express application over HTTPS from the same origin as its API and PostgreSQL-backed features. The static Pages build can remain a customer-facing preview, but it is not the full-stack production service.
+The approved deployment architecture separates the application tiers:
+
+- Customer-facing frontend: GitHub Pages
+- Backend and API: Render
+- Database: Neon PostgreSQL
+- Administrator interface: hosted by the Render backend service, not by GitHub Pages
+
+GitHub Pages serves static customer files and does not execute Express or connect directly to PostgreSQL. The Pages frontend calls the cross-origin Render API through `VITE_API_BASE_URL`. Render must return credentialed CORS responses that allow the exact GitHub Pages origin, and it must set cookie/session options that are compatible with the cross-origin browser relationship. The Pages admin URLs are static-only visual pages and must not be presented as a working administrator interface. Administrator sign-in, setup, and protected dashboard access belong to the Render-hosted HTTPS application.
+
+Administrator authentication has not been fully verified merely because this architecture is approved. CORS, HTTPS, cookie `Secure`/`SameSite` behavior, proxy forwarding, and Render-Neon database connectivity must be checked separately before administrator access is used.
 
 ## Business information
 
@@ -18,6 +27,7 @@ Business email: `dasparent@outlook.com`. Phone: `+254 706 892 739` and `+254 745
 
 - `client/` contains customer pages, admin pages, supplied brand/product images, CSS, and browser-side JavaScript.
 - `server/` contains the Express API, PostgreSQL repository and migrations, secure session handling, rate limits, Cloudinary image-upload integration, and Resend email integration.
+- `scripts/` contains catalogue rendering, Vite helpers, and the backend test runner; `test/` contains unit, client, integration, and security-boundary tests.
 - PostgreSQL is required for the full-stack site. Migrations run at startup, and the existing 30 products and 10 categories are seeded once. Later product edits are preserved across restarts.
 - Administrator passwords are scrypt-hashed. Sign-in uses opaque `HttpOnly` session cookies. There is no public registration endpoint.
 - The first owner creates an account once through `/admin/setup.html` using a short-lived authorization token privately provided by DASPAR. The database permanently locks this setup after the first successful account creation. After signing in, the owner can view and save the one-time emergency recovery key in Account Settings.
@@ -26,9 +36,17 @@ Business email: `dasparent@outlook.com`. Phone: `+254 706 892 739` and `+254 745
 - Customer inquiries are stored in PostgreSQL and available in the protected Inquiries dashboard. Product image uploads require a configured Cloudinary account; until configured, the upload API reports that uploads are unavailable rather than claiming success.
 - `server/scripts/backup-db.js` streams a custom-format PostgreSQL dump directly into AES-256-GCM encrypted output. `server/scripts/restore-db.js` requires an explicit destructive-operation confirmation, validates the encrypted backup, restores in a transaction, and removes its temporary plaintext dump.
 
+## Documentation
+
+- [Documentation index](docs/README.md)
+- [Architecture](docs/ARCHITECTURE.md), [database and migrations](docs/DATABASE.md), and [API reference](docs/API.md)
+- [Local setup](docs/LOCAL_SETUP.md), [deployment](docs/DEPLOYMENT.md), and [administrator guide](docs/ADMIN_GUIDE.md)
+- [Backup and restoration procedures](docs/BACKUPS_AND_RESTORATION.md)
+- [Contributing](CONTRIBUTING.md), [security reporting](SECURITY.md), and [changelog](CHANGELOG.md)
+
 ## Local development
 
-Requirements: Node.js 24 and npm 11.19.0, and PostgreSQL. The backup commands additionally require the PostgreSQL client utilities `pg_dump` and `pg_restore`.
+Requirements: Node.js `>=24.0.0 <25`, npm `11.19.0`, and PostgreSQL for backend development. The backup commands additionally require the PostgreSQL client utilities `pg_dump` and `pg_restore`.
 
 1. Install dependencies and create a private environment file:
 
@@ -93,6 +111,8 @@ The restore is transactional and aborts if the format, key, or authentication ta
 
 These scripts create encrypted files but do not upload them or schedule recurring backups. Many hosted application filesystems are temporary, so do not leave the only backup inside a running web service. Run the backup command from a secured operator machine with network access to the database, or transfer the encrypted file to a separate durable private backup location. Also enable the selected database provider's own backup/recovery capability. A backup command completing successfully does not, by itself, prove the file was copied off-host or that restoration has been tested.
 
+This README documents backup procedures, not completed operations. No backup, verification, restore, migration, or database command was performed while reviewing this documentation. Recurring backups and production restoration drills are not established by the repository alone.
+
 ## Optional integrations
 
 - `CLOUDINARY_URL`: private Cloudinary connection string for durable product-image uploads. Generated provider IDs are recorded in PostgreSQL before upload, then atomically removed from the cleanup queue when product-image metadata is saved. Confirmed image deletions are queued as `deletion`; failed or possibly late uploads are queued as `uncertain_upload`. A provider “not found” response completes an ordinary deletion, but uncertain uploads remain queued and are retried in case the upload appears later. If cleanup remains pending, the admin receives a warning rather than a false claim that remote images were removed.
@@ -105,35 +125,27 @@ Keep all secret values in the host's private environment-variable settings. Neve
 
 ## Build and run
 
-- `npm run build:pages` creates the static GitHub Pages package. It cannot run or authenticate against the Node API by itself.
+- `npm run build:pages` creates the static GitHub Pages customer package. It does not run or authenticate against the Render API by itself.
 - `npm run build` creates the production frontend in `dist/public/`.
-- `npm start` starts Express, applies pending migrations, and serves the API and built customer/admin pages from one origin. The process honors the host-provided `PORT` and listens on `0.0.0.0` in production. The readiness endpoint is `/api/health`.
+- `npm start` starts Express on Render, applies pending migrations, connects to Neon PostgreSQL, and serves the API and any Render-hosted application pages. The process honors the host-provided `PORT` and listens on `0.0.0.0` in production. The readiness endpoint is `/api/health`.
 
 Use Node.js 24, npm 11.19.0, and the project `.npmrc` security policy. For clean installs, run `npm ci` followed by `npm rebuild esbuild --ignore-scripts=false`. Build command: `npm run build`; start command: `npm start`; health-check path: `/api/health`.
 
-## Render setup
+## Render and Neon setup
 
-1. Create a Render Postgres database and a Node web service linked to this GitHub repository. Put both in the same region. In the database's connection details, use the internal database URL for the web service.
-2. Recommended web-service build command: `npm ci && npm rebuild esbuild --ignore-scripts=false && npm run build`. Start command: `npm start`; health-check path: `/api/health`. Apply this recommendation in Render's dashboard only after reviewing it; this migration does not change the existing Render service settings.
-3. In the service's Environment settings, add the private variables from the list below. Copy the actual internal `DATABASE_URL` from Render's database connection panel. Ensure it includes `sslmode=require` for TLS over the internal connection; if absent, append `?sslmode=require` (or `&sslmode=require` when the URL already has query parameters). Keep the private internal URL rather than replacing it with a public database URL. Production startup rejects a PostgreSQL URL that does not enable TLS.
-4. Before opening first-time setup, configure a temporary token as described in the “Owner-only first setup” section below. Once `/api/health` returns success, the client can open `/admin/setup.html` on the HTTPS service URL, enter the privately provided token, and create their administrator account. The page then redirects to sign-in; after signing in, the owner can view and save the recovery key in Account Settings.
-5. Configure the final HTTPS domain before changing `PUBLIC_ORIGIN` and `CORS_ORIGINS`. If the public customer site and admin/API are served from separate origins, use exact origins and validate credentialed cookies and CORS before sharing the site.
+The approved hosted architecture uses Render for the Node.js/Express backend and administrator pages, Neon PostgreSQL for database storage, and GitHub Pages for the static customer frontend.
 
-Render's dashboard uses the service's Environment page for private variables. Its PostgreSQL guide documents same-region internal URLs and TLS requirements: [Render environment variables](https://render.com/docs/configure-environment-variables), [Render Node/Express deployment](https://render.com/docs/deploy-node-express-app), [Render PostgreSQL connections](https://render.com/docs/postgresql-creating-connecting).
+1. Configure an approved Render Node.js web service for this repository. Set the build command to `npm ci && npm rebuild esbuild --ignore-scripts=false && npm run build`, the start command to `npm start`, and the health-check path to `/api/health`.
+2. Configure a private Neon `DATABASE_URL` on the Render service. Use the Neon connection settings and TLS requirements appropriate to the selected role and connection mode. Production startup rejects missing or disabled PostgreSQL TLS.
+3. Add the private application variables from the production environment list below. Keep `DATABASE_URL`, `SESSION_SECRET`, provider credentials, setup authorization, and backup keys out of Git and browser variables.
+4. Configure exact HTTPS origins in `PUBLIC_ORIGIN` and `CORS_ORIGINS`. The GitHub Pages origin and Render origin are separate origins, so `CORS_ORIGINS` must explicitly allow Pages and credentialed cookies must use compatible HTTPS `Secure` and `SameSite` settings.
+5. Before opening first-time setup, configure a short-lived private setup token and expiry on Render. Once `/api/health` succeeds, the authorized owner can open `/admin/setup.html` on Render, enter the privately provided token, and create the account.
+
+This documentation does not establish that the Render service, Neon database, CORS policy, cookies, or administrator authentication has been fully verified. Those checks require separate operational confirmation.
 
 ### Owner-only first setup
 
 The public setup page is protected by a temporary bearer token checked by the backend. Generate a new 32-byte token locally with Node.js, for example using `node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('base64url'))"`. Keep the output private. In Render's private Environment settings, set `ADMIN_SETUP_TOKEN` to that value and `ADMIN_SETUP_TOKEN_EXPIRES_AT` to a UTC ISO-8601 time within the next 14 days (336 hours). Provide the token to the business owner through a verified secure-sharing channel; do not put it in a URL, source file, public message, or screenshot. The owner enters it on the setup page, then chooses their own email and password. After successful setup, the database permanently locks initial setup; remove both temporary environment values from Render. A missing, invalid, or expired token fails closed, and the token is not needed for normal login.
-
-## Railway setup
-
-1. Create a Railway project from this GitHub repository, then add a PostgreSQL service to the same project. Keep the database private; the application should use its private service-variable reference rather than enabling a public TCP proxy.
-2. In the app service's Variables tab, add `DATABASE_URL` as a reference to the PostgreSQL service's `DATABASE_URL` (for a service named `Postgres`, the reference form is `${{Postgres.DATABASE_URL}}`). Verify that the referenced URL enables TLS. If it does not, use the provider's documented TLS-required URL parameter, or set `DATABASE_SSL=true` only when Node can validate the database server's certificate. Production startup rejects missing or explicitly disabled database TLS.
-3. Set the build command to `npm ci && npm rebuild esbuild --ignore-scripts=false && npm run build`, the start command to `npm start`, and the service health-check path to `/api/health`. Railway injects `PORT`; the application listens on it.
-4. Add the private environment variables listed below, review and deploy the staged variable changes, then generate/attach the HTTPS domain in the app service's Networking settings.
-5. Before first setup, configure a short-lived authorization token privately. Once `/api/health` succeeds on the HTTPS domain, the owner opens `/admin/setup.html`, creates the first administrator, and signs in. The owner can then view and save the recovery key in Account Settings.
-
-Railway documents service-to-service PostgreSQL references in its [PostgreSQL guide](https://docs.railway.com/databases/postgresql), variable references in [Using Variables](https://docs.railway.com/guides/variables), Express deployments in [Deploy an Express App](https://docs.railway.com/guides/express), and the `/api/health` setup under [Healthchecks](https://docs.railway.com/deployments/healthchecks).
 
 ## Production environment variables
 
