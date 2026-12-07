@@ -1,0 +1,81 @@
+# API Reference
+
+The Express application serves JSON under `/api`. Routes are mounted from `server/app.js`, `server/routes/public.js`, and `server/routes/admin.js`. Unless otherwise stated, request and response bodies use JSON. The app allows credentialed CORS only from exact configured origins, and mutating routes require a trusted origin. Admin endpoints require the `daspar_session` cookie except for public setup status, setup, sign-in, session status, and recovery flows.
+
+## Health
+
+| Method and path | Access | Behavior |
+| --- | --- | --- |
+| `GET /api/health` | Public | Pings PostgreSQL. Returns `200 {"status":"healthy"}` when available, otherwise `503 {"status":"unavailable"}`. `HEAD` is also exempt from production HTTP rejection. |
+
+## Public catalogue and inquiries
+
+The public router is mounted at both `/api/public` and `/api`, so both route prefixes below are available where listed.
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/public/products` and `GET /api/products` | Returns product array. Optional `category` and `q` query values are bounded to 80 and 100 characters. `category=all` does not filter by category. Database failure returns `503`. |
+| `GET /api/public/products/:id` and `GET /api/products/:id` | Returns one product or `404`. Database failure returns `503`. |
+| `GET /api/public/categories` and `GET /api/categories` | Returns categories ordered by sort order and ID, or `503` if unavailable. |
+| `POST /api/public/contact-inquiries` and `POST /api/contact-inquiries` | Requires trusted origin, validates name/email/subject/message, applies database-backed rate limiting, saves the inquiry, then requests Resend notification. See behavior note below. |
+
+Contact JSON fields are `name`, `email`, `subject`, and `message`. Limits are name 1–120 characters, email up to 254 characters, subject 1–160 characters, and message 1–10,000 characters. Successful provider acceptance returns `201` with `success: true`; it confirms provider acceptance, not delivery to an inbox. The inquiry row is inserted before the email request, so a provider/configuration failure can return `503` even though the row has already been saved. A database insert failure returns `503` and reports that saving failed.
+
+## Administrator setup and sessions
+
+| Method and path | Auth | Behavior |
+| --- | --- | --- |
+| `GET /api/admin/setup/status` | Public | Returns `{setupComplete}`; does not reveal the setup token. |
+| `POST /api/admin/setup` | Trusted origin; temporary setup authorization | Creates the first administrator only. Requires `setupAuthorizationToken`, `email`, `password`, and `confirmPassword`; password length is 12–128 and must match. Rate-limited. Returns `409` after setup is locked. |
+| `POST /api/admin/session` | Trusted origin | Validates credentials, creates a database session, and sets the HttpOnly `daspar_session` cookie. Invalid credentials return `401`; throttled attempts return `429`. |
+| `GET /api/admin/session` | Cookie optional | Returns `{authenticated:false}` or authenticated user identity. Invalid/expired cookie is cleared. |
+| `DELETE /api/admin/session` | Trusted origin | Deletes the current session, clears the cookie, and returns `{success:true}` when confirmed. |
+
+Setup tokens are supplied only in the POST JSON body and are checked against private `ADMIN_SETUP_TOKEN` and `ADMIN_SETUP_TOKEN_EXPIRES_AT` configuration. The database permanently locks first setup after success. No public registration endpoint exists.
+
+## Password and recovery
+
+| Method and path | Auth | Behavior |
+| --- | --- | --- |
+| `POST /api/admin/password-reset/request` | Trusted origin | Requests a single-use email reset link, expiring after 30 minutes. Requires Resend key, sender, and public origin. Returns generic `202` messaging when configured; it does not confirm inbox delivery. If recovery is unconfigured, returns `503` and states no email was sent and no password changed. |
+| `POST /api/admin/password-reset/complete` | Trusted origin | Requires `token`, `password`, and `confirmPassword`. Token must be valid, unused, and unexpired; password length is 12–128. Successful reset revokes sessions. |
+| `POST /api/admin/recovery-key/reset` | Trusted origin | Requires administrator `email`, `recoveryKey`, `password`, and `confirmPassword`. On success changes password, revokes all sessions, rotates the key, and returns the replacement key once. |
+| `POST /api/admin/account/recovery-key/view` | Admin + trusted origin | Requires current password; returns the stored recovery key only after verification. Rate-limited. |
+| `POST /api/admin/account/recovery-key/rotate` | Admin + trusted origin | Requires current password and returns a replacement key; the old key stops working. |
+| `PATCH /api/admin/account/email` | Admin + trusted origin | Requires a valid email and current password. Email is case-insensitively unique; success revokes sessions and requires sign-in again. |
+| `POST /api/admin/account/password` | Admin + trusted origin | Requires current password and matching new password/confirmation. Success revokes sessions and requires sign-in again. |
+| `GET /api/admin/account` | Admin | Returns email and role, never the recovery key. |
+
+All recovery endpoints have database-backed rate limits. Passwords are never returned by the API.
+
+## Administrator operations
+
+| Method and path | Auth | Behavior |
+| --- | --- | --- |
+| `GET /api/admin/stats` | Admin | Returns `totalProducts`, `inStock`, and distinct `totalPhotos`. |
+| `GET /api/admin/inquiries?limit=100` | Admin | Returns newest inquiries first. Limit defaults to 100 and is clamped to 1–200. |
+| `GET /api/admin/products` | Admin | Returns products; supports the same bounded `category` and `q` query values as public catalogue. |
+| `POST /api/admin/products` | Admin + trusted origin | Creates a product from name, category ID, description, specifications, and availability. Image URLs supplied in the request are ignored; images use the upload route. Returns `201`. |
+| `PATCH /api/admin/products/:id` | Admin + trusted origin | Updates only name, category ID, description, specifications, or availability. Empty/unknown fields are rejected. Returns `404` if absent. |
+| `DELETE /api/admin/products/:id` | Admin + trusted origin | Deletes product and queues unreferenced provider assets for cleanup. Response includes `imageCleanupPending`. |
+| `GET /api/admin/products/:id/images` | Admin | Returns ordered image metadata and whether each is the primary image. |
+| `POST /api/admin/products/:id/images` | Admin + trusted origin | Multipart field name `photos`; up to 10 JPEG/PNG/WebP/AVIF files, each up to 10 MiB. Requires configured Cloudinary. Query `replace=true` replaces existing images; otherwise appends. |
+| `DELETE /api/admin/products/:id/images` | Admin + trusted origin | JSON `{assetUrl}` removes an image and queues any now-unreferenced provider asset for cleanup. |
+| `GET /api/admin/image-cleanup` | Admin | Returns pending/uncertain cleanup state and whether Cloudinary is configured. |
+| `POST /api/admin/image-cleanup/retry` | Admin + trusted origin | Manually retries eligible cleanup work; pending state is retained on provider failure or uncertain “not found” outcomes. Rate-limited. |
+| `GET /api/admin/audit-logs` | Admin | Returns the newest audit events (repository default 200). |
+
+Product validation limits names to 120 characters, category IDs to 80, descriptions to 10,000, specifications to 50 entries (labels up to 120 and values up to 500 characters), and image references to 100 entries of at most 2,048 characters. Availability is one of `in_stock`, `out_of_stock`, or `pending`.
+
+## Common failures and security behavior
+
+- `400`: invalid input, upload rejected, or invalid recovery data.
+- `401`: missing/expired session, invalid credentials, or failed current-password verification.
+- `403`: untrusted origin or invalid/expired setup authorization.
+- `404`: unknown route, product, or asset target.
+- `409`: setup already complete or duplicate administrator email.
+- `426`: production request is not HTTPS, except health probes.
+- `429`: rate limit reached; response includes `Retry-After` and `retryAfter` where available.
+- `503`: database/provider unavailable or operation could not be confirmed.
+
+Unexpected errors use a bounded generic JSON response with a request ID. Server diagnostics avoid returning internal exception details to clients. See [Administrator guide](ADMIN_GUIDE.md) for owner workflows and [Architecture](ARCHITECTURE.md) for trust boundaries.
