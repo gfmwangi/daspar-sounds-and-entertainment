@@ -71,6 +71,182 @@ All recovery endpoints have database-backed rate limits. Passwords are never ret
 
 Product validation limits names to 120 characters, category IDs to 80, descriptions to 10,000, specifications to 50 entries (labels up to 120 and values up to 500 characters), and image references to 100 entries of at most 2,048 characters. Availability is one of `in_stock`, `out_of_stock`, or `pending`.
 
+## Services
+
+### `GET /api/public/services`
+
+- **Access:** Public.
+- **Authentication:** None.
+- **Query parameters:** None.
+- **Success:** `200 OK`
+
+```json
+[
+  {
+    "id": "pa-systems",
+    "name": "PA Systems",
+    "slug": "pa-systems",
+    "summary": "Public address system solutions.",
+    "description": "Complete PA system installation and support.",
+    "sortOrder": 1
+  }
+]
+```
+
+Only services where `active=true` are returned. Results are ordered by `sortOrder` ascending, then service ID ascending.
+
+The alias `GET /api/services` is also mounted by the public router.
+
+- `503 Service temporarily unavailable` if the database cannot be read.
+
+### `GET /api/public/services/:id`
+
+- **Access:** Public.
+- **Authentication:** None.
+- **Path parameters:**
+  - `id`: lowercase textual service ID; maximum 160 characters.
+- **Success:** `200 OK` with the same public service fields shown above.
+- **404:** Service missing or inactive.
+- **503:** Database unavailable.
+
+Public responses do not include `active`, timestamps, or other administrator-only state.
+
+The alias `GET /api/services/:id` is also mounted by the public router.
+
+### `GET /api/admin/services`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie; no Bearer-token fallback.
+- **Query parameters:** None.
+- **Success:** `200 OK`
+
+```json
+[
+  {
+    "id": "pa-systems",
+    "name": "PA Systems",
+    "slug": "pa-systems",
+    "summary": "Public address system solutions.",
+    "description": "Complete PA system installation and support.",
+    "sortOrder": 1,
+    "active": true,
+    "createdAt": "2026-12-08T10:00:00.000Z",
+    "updatedAt": "2026-12-08T10:00:00.000Z"
+  }
+]
+```
+
+Administrator retrieval includes inactive services and is ordered by `sortOrder` ascending, then service ID ascending.
+
+- `401`: Authentication required.
+- `503`: Database unavailable.
+
+### `POST /api/admin/services`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Trusted origin:** Required.
+- **Request body:**
+
+```json
+{
+  "name": "PA Systems",
+  "slug": "pa-systems",
+  "summary": "Professional PA system solutions.",
+  "description": "Complete PA system installation and support.",
+  "sortOrder": 1,
+  "active": true
+}
+```
+
+Field constraints:
+
+- `name`: string, 1–120 characters, required.
+- `slug`: string, 1–160 characters, required, lowercase alphanumeric segments separated by single hyphens.
+- `summary`: string, maximum 500 characters, optional.
+- `description`: string, maximum 10,000 characters, optional.
+- `sortOrder`: integer, at least `1`, required.
+- `active`: boolean, optional and defaults to `true`.
+
+The service ID is generated from the name using DASPAR's slug convention. A numeric suffix is used if the generated ID already exists. The slug remains separately enforceable and must be unique.
+
+- `201`: Returns the created service in the administrator response shape.
+- `400`: Invalid field type or constraint.
+- `401`: Missing or expired administrator session.
+- `403`: Untrusted origin.
+- `409`: Duplicate slug or generated ID conflict.
+- `429`: Service mutation rate limit reached.
+- `503`: Database unavailable.
+
+The `CREATE_SERVICE` audit entry includes the administrator identity and service name/ID.
+
+### `PATCH /api/admin/services/:id`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Trusted origin:** Required.
+- **Path parameter:** `id`, stable textual service ID.
+- **Request body:** Any of the following fields:
+
+```json
+{
+  "name": "PA Systems and Live Sound",
+  "slug": "pa-systems-live-sound",
+  "summary": "Updated summary.",
+  "description": "Updated description.",
+  "sortOrder": 2,
+  "active": false
+}
+```
+
+At least one field is required. Omitted fields remain unchanged. Validation constraints match the create endpoint for each supplied field.
+
+- `200`: Returns the updated administrator service object.
+- `400`: Invalid or unknown fields, empty body, or invalid values.
+- `401`: Missing or expired administrator session.
+- `403`: Untrusted origin.
+- `404`: Service ID missing.
+- `409`: Another service uses the supplied slug.
+- `429`: Service mutation rate limit reached.
+- `503`: Database unavailable.
+
+The `UPDATE_SERVICE` audit entry includes the administrator identity and resulting service name/ID.
+
+### `DELETE /api/admin/services/:id`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Trusted origin:** Required.
+- **Path parameter:** `id`, stable textual service ID.
+- **Success:** `200 OK`
+
+```json
+{
+  "success": true,
+  "deletedId": "pa-systems"
+}
+```
+
+- `401`: Missing or expired administrator session.
+- `403`: Untrusted origin.
+- `404`: Service ID missing or invalid.
+- `429`: Service mutation rate limit reached.
+- `503`: Database unavailable.
+
+Deletion does not affect products, categories, enquiries, or other tables.
+
+The `DELETE_SERVICE` audit entry includes the administrator identity and deleted service name/ID.
+
+All services endpoints use the existing JSON error convention:
+
+```json
+{
+  "error": "The service could not be created."
+}
+```
+
+Unexpected global errors may additionally include a `requestId` field.
+
 ## Common failures and security behavior
 
 - `400`: invalid input, upload rejected, or invalid recovery data.

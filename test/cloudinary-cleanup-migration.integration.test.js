@@ -11,7 +11,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const migrationPath = path.join(root, "server", "db", "migrations", "007_uncertain_cloudinary_cleanup_default.sql");
 const databasePath = path.join(root, "server", "db", "database.js");
 const migrationDirectory = path.join(root, "server", "db", "migrations");
-const expectedVersions = ["001", "002", "003", "004", "005", "006", "007"];
+const expectedVersions = ["001", "002", "003", "004", "005", "006", "007", "008"];
 let pool;
 
 function assertIsolatedDatabaseUrl() {
@@ -65,10 +65,10 @@ before(async () => {
       .filter((file) => /^\d+_[a-z0-9_-]+\.sql$/i.test(file))
       .sort((a, b) => a.localeCompare(b))
       .map((file) => file.slice(0, file.indexOf("_")));
-    assert.deepEqual(migrations, expectedVersions, "Local migration files must be registered in order 001–007.");
+    assert.deepEqual(migrations, expectedVersions, "Local migration files must be registered in order 001–008.");
 
     const applied = await pool.query("SELECT version FROM schema_migrations ORDER BY version");
-    assert.deepEqual(applied.rows.map((row) => row.version), expectedVersions, "Migrations 001–007 must already be applied.");
+    assert.deepEqual(applied.rows.map((row) => row.version), expectedVersions, "Migrations 001–008 must already be applied.");
   } catch (error) {
     await pool.end();
     pool = undefined;

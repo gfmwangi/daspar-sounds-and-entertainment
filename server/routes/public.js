@@ -3,6 +3,7 @@ import { db } from "../db/database.js";
 import { contactLimiter } from "../middleware/rateLimiter.js";
 import { requireTrustedOrigin } from "../security/session.js";
 import { sendContactInquiryEmail } from "../services/contactEmail.js";
+import { serviceService, validateServiceId } from "../services/serviceService.js";
 
 const router = express.Router();
 
@@ -30,6 +31,26 @@ router.get("/categories", async (req, res) => {
     return res.json(await db.getCategories());
   } catch {
     return res.status(503).json({ error: "Product categories are temporarily unavailable." });
+  }
+});
+
+router.get("/services", async (_req, res) => {
+  try {
+    return res.json(await serviceService.listActive());
+  } catch {
+    return res.status(503).json({ error: "Services are temporarily unavailable." });
+  }
+});
+
+router.get("/services/:id", async (req, res) => {
+  if (!validateServiceId(req.params.id)) {
+    return res.status(404).json({ error: "Service not found." });
+  }
+  try {
+    const service = await serviceService.getActiveById(req.params.id);
+    return service ? res.json(service) : res.status(404).json({ error: "Service not found." });
+  } catch {
+    return res.status(503).json({ error: "Service details are temporarily unavailable." });
   }
 });
 

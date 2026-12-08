@@ -170,6 +170,147 @@ export class Database {
     return result.rows[0] || null;
   }
 
+  async getActiveServices() {
+    const result = await this.pool.query(
+      `SELECT id, name, slug, summary, description, sort_order AS "sortOrder", active,
+              created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM services
+       WHERE active=TRUE
+       ORDER BY sort_order ASC, id ASC`,
+    );
+    return result.rows.map((row) => ({ ...row, createdAt: mapDate(row.createdAt), updatedAt: mapDate(row.updatedAt) }));
+  }
+
+  async getAllServices() {
+    const result = await this.pool.query(
+      `SELECT id, name, slug, summary, description, sort_order AS "sortOrder", active,
+              created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM services
+       ORDER BY sort_order ASC, id ASC`,
+    );
+    return result.rows.map((row) => ({ ...row, createdAt: mapDate(row.createdAt), updatedAt: mapDate(row.updatedAt) }));
+  }
+
+  async getActiveServiceById(id) {
+    const result = await this.pool.query(
+      `SELECT id, name, slug, summary, description, sort_order AS "sortOrder", active,
+              created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM services
+       WHERE id=$1 AND active=TRUE`,
+      [id],
+    );
+    if (!result.rows[0]) return null;
+    return { ...result.rows[0], createdAt: mapDate(result.rows[0].createdAt), updatedAt: mapDate(result.rows[0].updatedAt) };
+  }
+
+  async getServiceById(id) {
+    const result = await this.pool.query(
+      `SELECT id, name, slug, summary, description, sort_order AS "sortOrder", active,
+              created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM services
+       WHERE id=$1`,
+      [id],
+    );
+    if (!result.rows[0]) return null;
+    return { ...result.rows[0], createdAt: mapDate(result.rows[0].createdAt), updatedAt: mapDate(result.rows[0].updatedAt) };
+  }
+
+  async createService({ name, slug, summary = "", description = "", sortOrder, active = true }) {
+    const baseId = slugify(name);
+    return this.transaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["daspar:service-create"]);
+      const duplicateSlug = await client.query(
+        "SELECT id FROM services WHERE LOWER(slug)=LOWER($1) LIMIT 1",
+        [slug],
+      );
+      if (duplicateSlug.rowCount > 0) return { conflict: "duplicate_slug" };
+
+      let serviceId = baseId;
+      for (let suffix = 0; suffix < 10_000; suffix += 1) {
+        const candidate = suffix === 0 ? baseId : `${baseId}-${suffix}`;
+        const existing = await client.query("SELECT 1 FROM services WHERE id=$1", [candidate]);
+        if (!existing.rowCount) {
+          serviceId = candidate;
+          break;
+        }
+      }
+
+      const result = await client.query(
+        `INSERT INTO services(id, name, slug, summary, description, sort_order, active)
+         VALUES($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT(id) DO NOTHING
+         RETURNING id, name, slug, summary, description, sort_order AS "sortOrder", active,
+                   created_at AS "createdAt", updated_at AS "updatedAt"`,
+        [serviceId, String(name).trim(), slug, String(summary).trim(), String(description).trim(), sortOrder, active],
+      );
+      if (result.rowCount === 0) return { conflict: "duplicate_id" };
+      return {
+        service: {
+          ...result.rows[0],
+          createdAt: mapDate(result.rows[0].createdAt),
+          updatedAt: mapDate(result.rows[0].updatedAt),
+        },
+      };
+    });
+  }
+
+  async updateService(id, updates) {
+    return this.transaction(async (client) => {
+      const existing = await client.query(
+        `SELECT id, name, slug, summary, description, sort_order AS "sortOrder", active
+         FROM services WHERE id=$1 FOR UPDATE`,
+        [id],
+      );
+      if (existing.rowCount === 0) return { notFound: true };
+
+      if (updates.slug !== undefined) {
+        const duplicateSlug = await client.query(
+          "SELECT id FROM services WHERE LOWER(slug)=LOWER($1) AND id<>$2 LIMIT 1",
+          [updates.slug, id],
+        );
+        if (duplicateSlug.rowCount > 0) return { conflict: "duplicate_slug" };
+      }
+
+      const current = existing.rows[0];
+      const values = [
+        id,
+        updates.name === undefined ? current.name : String(updates.name).trim(),
+        updates.slug === undefined ? current.slug : updates.slug,
+        updates.summary === undefined ? current.summary : String(updates.summary).trim(),
+        updates.description === undefined ? current.description : String(updates.description).trim(),
+        updates.sortOrder === undefined ? current.sortOrder : updates.sortOrder,
+        updates.active === undefined ? current.active : updates.active,
+      ];
+      const result = await client.query(
+        `UPDATE services
+         SET name=$2, slug=$3, summary=$4, description=$5, sort_order=$6, active=$7, updated_at=NOW()
+         WHERE id=$1
+         RETURNING id, name, slug, summary, description, sort_order AS "sortOrder", active,
+                   created_at AS "createdAt", updated_at AS "updatedAt"`,
+        values,
+      );
+      return {
+        service: {
+          ...result.rows[0],
+          createdAt: mapDate(result.rows[0].createdAt),
+          updatedAt: mapDate(result.rows[0].updatedAt),
+        },
+      };
+    });
+  }
+
+  async deleteService(id) {
+    return this.transaction(async (client) => {
+      const existing = await client.query(
+        "SELECT id, name, slug FROM services WHERE id=$1 FOR UPDATE",
+        [id],
+      );
+      if (existing.rowCount === 0) return { notFound: true };
+      await client.query("DELETE FROM services WHERE id=$1", [id]);
+      return { deleted: true, service: existing.rows[0] };
+    });
+  }
+
   async createCategory({ label, categoryGroup }) {
     const cleanLabel = String(label).trim();
     const cleanGroup = String(categoryGroup).trim();

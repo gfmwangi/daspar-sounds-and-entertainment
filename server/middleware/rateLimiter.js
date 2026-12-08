@@ -77,6 +77,11 @@ export const categoryMutationLimiter = databaseRateLimiter({
   message: "Too many category changes. Please wait before trying again.",
 });
 
+export const serviceMutationLimiter = databaseRateLimiter({
+  buckets: [{ key: (req) => `service-mutation-admin:${req.adminId || "unknown"}`, maxHits: 20, windowSeconds: 900 }],
+  message: "Too many service changes. Please wait before trying again.",
+});
+
 export const recoveryLimiter = databaseRateLimiter({
   buckets: [
     { key: (req) => `recovery-ip:${req.ip || "unknown"}`, maxHits: 5, windowSeconds: 900 },

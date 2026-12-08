@@ -24,6 +24,37 @@ The catalogue seed comes from `client/src/data/products.js` and is recorded in `
 | `audit_logs` | Administrator action, email, optional product ID, details, and timestamp. |
 | `rate_limit_events` | Hashed rate-limit bucket and event time used by database-backed request limits. |
 | `catalog_seed_runs` | Idempotency record and counts for initial catalogue seeding. |
+| `services` | Public service catalogue with stable IDs, unique slugs, positive sort order, active state, and timestamps. |
+
+The `services` table has this structure:
+
+```sql
+id TEXT PRIMARY KEY
+name VARCHAR(120) NOT NULL
+slug VARCHAR(160) NOT NULL UNIQUE
+summary VARCHAR(500) NOT NULL DEFAULT ''
+description TEXT NOT NULL DEFAULT ''
+sort_order INTEGER NOT NULL CHECK (sort_order > 0)
+active BOOLEAN NOT NULL DEFAULT TRUE
+created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+```
+
+Migration `008_services.sql` creates `services_active_sort_order_idx ON (active, sort_order, id)`. The slug unique constraint supplies uniqueness enforcement.
+
+Migration `008_services.sql` seeds:
+
+| ID | Name | Slug | Sort order |
+|---|---|---|---:|
+| `pa-systems` | PA Systems | `pa-systems` | 1 |
+| `sound-engineering` | Sound Engineering | `sound-engineering` | 2 |
+| `installation-maintenance` | Installation and Maintenance | `installation-maintenance` | 3 |
+| `cctv-installation` | CCTV Installation | `cctv-installation` | 4 |
+| `speaker-repair` | Speaker Repair | `speaker-repair` | 5 |
+| `electrical-electronics-maintenance` | Electrical and Electronics Maintenance | `electrical-electronics-maintenance` | 6 |
+| `electrical-engineering` | Electrical Engineering | `electrical-engineering` | 7 |
+
+Seeding uses `ON CONFLICT(id) DO NOTHING`, so rerunning the SQL preserves administrator edits and does not replace existing IDs.
 
 The JSONB `products.images` array is the ordered public image URL list. `product_image_assets` adds provider IDs for managed Cloudinary assets; legacy/static image URLs may have no corresponding provider row. The first array item is treated as the primary image by the admin UI.
 
@@ -38,6 +69,7 @@ The JSONB `products.images` array is the ordered public image URL list. `product
 | 005 | `005_cloudinary_uncertain_upload_cleanup.sql` | Cleanup reason, uncertain-upload timestamp, constraint, and partial index. |
 | 006 | `006_legacy_cloudinary_cleanup_uncertain.sql` | Reclassifies older ambiguous queue rows as uncertain uploads while preserving their history. |
 | 007 | `007_uncertain_cloudinary_cleanup_default.sql` | Locks and reclassifies remaining legacy rows, then defaults new queue rows to `uncertain_upload` unless code states otherwise. |
+| 008 | `008_services.sql` | Creates the services table and indexes, adds positive sort-order validation, and idempotently seeds seven initial DASPAR services. |
 
 Migration `007` deliberately preserves queue retry metadata. Migration tests require the local isolated database `daspar_test_isolated` at `127.0.0.1:5432` and verify migration history before running. Never run that test against another database.
 

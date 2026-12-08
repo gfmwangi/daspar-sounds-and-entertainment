@@ -8,10 +8,11 @@ import { db } from "../db/database.js";
 import { config } from "../config.js";
 import { verifyPassword } from "../services/authService.js";
 import { requireAdmin, requireTrustedOrigin, COOKIE_NAME, sessionCookieOptions, clearSessionCookie } from "../security/session.js";
-import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter, categoryMutationLimiter } from "../middleware/rateLimiter.js";
+import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter, categoryMutationLimiter, serviceMutationLimiter } from "../middleware/rateLimiter.js";
 import { uploadProductImages } from "../middleware/upload.js";
 import { isSetupAuthorizationValid } from "../security/setupAuthorization.js";
 import { retryPendingCloudinaryDeletions } from "../services/cloudinaryCleanup.js";
+import { serviceService, validateServiceCreate, validateServiceUpdate, validateServiceId } from "../services/serviceService.js";
 
 const router = express.Router();
 const allowedImageTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
@@ -460,6 +461,99 @@ router.delete("/categories/:id", requireTrustedOrigin, requireAdmin, categoryMut
       return res.status(409).json({ error: "Category cannot be deleted because products reference it." });
     }
     return res.status(503).json({ error: "The category could not be deleted." });
+  }
+});
+
+router.get("/services", requireAdmin, async (_req, res) => {
+  try {
+    return res.json(await serviceService.listAll());
+  } catch {
+    return res.status(503).json({ error: "Services are temporarily unavailable." });
+  }
+});
+
+router.post("/services", requireTrustedOrigin, requireAdmin, serviceMutationLimiter, async (req, res) => {
+  const input = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+  if (Object.keys(input).some((key) => !["name", "slug", "summary", "description", "sortOrder", "active"].includes(key))) {
+    return res.status(400).json({ error: "Only name, slug, summary, description, sortOrder, and active can be submitted." });
+  }
+  const validationError = validateServiceCreate(input);
+  if (validationError) return res.status(400).json({ error: validationError });
+
+  try {
+    const result = await serviceService.create(input);
+    if (result.conflict === "duplicate_slug") {
+      return res.status(409).json({ error: "A service with this slug already exists." });
+    }
+    if (result.conflict) {
+      return res.status(409).json({ error: "A service with this ID already exists." });
+    }
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "CREATE_SERVICE",
+      details: `Created service: ${result.service.name} (${result.service.id})`,
+    });
+    return res.status(201).json(result.service);
+  } catch (error) {
+    if (error.code === "23505") {
+      return res.status(409).json({ error: "A service slug or ID conflicts with an existing service." });
+    }
+    return res.status(503).json({ error: "The service could not be created." });
+  }
+});
+
+router.patch("/services/:id", requireTrustedOrigin, requireAdmin, serviceMutationLimiter, async (req, res) => {
+  if (!validateServiceId(req.params.id)) {
+    return res.status(404).json({ error: "Service not found." });
+  }
+  const input = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+  const validationError = validateServiceUpdate(input);
+  if (validationError) {
+    if (Object.keys(input).length === 0) return res.status(400).json({ error: validationError });
+    return res.status(400).json({ error: validationError });
+  }
+
+  try {
+    const result = await serviceService.update(req.params.id, input);
+    if (result.notFound) return res.status(404).json({ error: "Service not found." });
+    if (result.conflict === "duplicate_slug") {
+      return res.status(409).json({ error: "Another service already uses this slug." });
+    }
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "UPDATE_SERVICE",
+      details: `Updated service: ${result.service.name} (${result.service.id})`,
+    });
+    return res.json(result.service);
+  } catch (error) {
+    if (error.code === "23505") {
+      return res.status(409).json({ error: "The service update conflicts with an existing service." });
+    }
+    if (error.code === "23514") {
+      return res.status(400).json({ error: "Service sort order must be a positive integer." });
+    }
+    return res.status(503).json({ error: "The service could not be updated." });
+  }
+});
+
+router.delete("/services/:id", requireTrustedOrigin, requireAdmin, serviceMutationLimiter, async (req, res) => {
+  if (!validateServiceId(req.params.id)) {
+    return res.status(404).json({ error: "Service not found." });
+  }
+  try {
+    const result = await serviceService.delete(req.params.id);
+    if (result.notFound) return res.status(404).json({ error: "Service not found." });
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "DELETE_SERVICE",
+      details: `Deleted service: ${result.service.name} (${result.service.id})`,
+    });
+    return res.json({ success: true, deletedId: req.params.id });
+  } catch {
+    return res.status(503).json({ error: "The service could not be deleted." });
   }
 });
 
