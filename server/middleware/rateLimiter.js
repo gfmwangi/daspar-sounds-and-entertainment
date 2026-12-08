@@ -82,6 +82,11 @@ export const serviceMutationLimiter = databaseRateLimiter({
   message: "Too many service changes. Please wait before trying again.",
 });
 
+export const enquiryMutationLimiter = databaseRateLimiter({
+  buckets: [{ key: (req) => `enquiry-mutation-admin:${req.adminId || "unknown"}`, maxHits: 30, windowSeconds: 900 }],
+  message: "Too many enquiry changes. Please wait before trying again.",
+});
+
 export const recoveryLimiter = databaseRateLimiter({
   buckets: [
     { key: (req) => `recovery-ip:${req.ip || "unknown"}`, maxHits: 5, windowSeconds: 900 },

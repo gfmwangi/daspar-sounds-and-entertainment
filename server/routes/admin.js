@@ -8,11 +8,12 @@ import { db } from "../db/database.js";
 import { config } from "../config.js";
 import { verifyPassword } from "../services/authService.js";
 import { requireAdmin, requireTrustedOrigin, COOKIE_NAME, sessionCookieOptions, clearSessionCookie } from "../security/session.js";
-import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter, categoryMutationLimiter, serviceMutationLimiter } from "../middleware/rateLimiter.js";
+import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter, categoryMutationLimiter, serviceMutationLimiter, enquiryMutationLimiter } from "../middleware/rateLimiter.js";
 import { uploadProductImages } from "../middleware/upload.js";
 import { isSetupAuthorizationValid } from "../security/setupAuthorization.js";
 import { retryPendingCloudinaryDeletions } from "../services/cloudinaryCleanup.js";
 import { serviceService, validateServiceCreate, validateServiceUpdate, validateServiceId } from "../services/serviceService.js";
+import { enquiryService, validateEnquiryId, validateEnquiryListQuery, validateStatusUpdate, validateEnquiryNote } from "../services/enquiryService.js";
 
 const router = express.Router();
 const allowedImageTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
@@ -558,12 +559,113 @@ router.delete("/services/:id", requireTrustedOrigin, requireAdmin, serviceMutati
 });
 
 router.get("/inquiries", requireAdmin, async (req, res) => {
-  const parsedLimit = Number.parseInt(String(req.query.limit || "100"), 10);
-  const limit = Number.isInteger(parsedLimit) ? Math.max(1, Math.min(parsedLimit, 200)) : 100;
+  const validationError = validateEnquiryListQuery(req.query);
+  if (validationError) return res.status(400).json({ error: validationError });
+  const page = Number.parseInt(String(req.query.page ?? "1"), 10);
+  const limit = Number.parseInt(String(req.query.pageSize ?? req.query.limit ?? "100"), 10);
+  const status = typeof req.query.status === "string" && req.query.status.trim()
+    ? req.query.status.trim()
+    : undefined;
+  const search = typeof req.query.search === "string" ? req.query.search.trim().slice(0, 100) : "";
   try {
-    return res.json(await db.getContactInquiries({ limit }));
+    const result = await enquiryService.list({ limit, page, status, search });
+    const totalPages = Math.max(1, Math.ceil(result.total / limit));
+    res.setHeader("X-Total-Count", String(result.total));
+    res.setHeader("X-Page", String(page));
+    res.setHeader("X-Page-Size", String(limit));
+    res.setHeader("X-Total-Pages", String(totalPages));
+    return res.json(result.enquiries);
   } catch {
     return res.status(503).json({ error: "Customer inquiries are temporarily unavailable." });
+  }
+});
+
+router.get("/inquiries/:id", requireAdmin, async (req, res) => {
+  if (!validateEnquiryId(req.params.id)) return res.status(400).json({ error: "Enquiry ID is invalid." });
+  try {
+    const enquiry = await enquiryService.getById(req.params.id);
+    return enquiry
+      ? res.json(enquiry)
+      : res.status(404).json({ error: "Enquiry not found." });
+  } catch {
+    return res.status(503).json({ error: "Enquiry details are temporarily unavailable." });
+  }
+});
+
+router.patch("/inquiries/:id/status", requireTrustedOrigin, requireAdmin, enquiryMutationLimiter, async (req, res) => {
+  if (!validateEnquiryId(req.params.id)) return res.status(400).json({ error: "Enquiry ID is invalid." });
+  const validationError = validateStatusUpdate(req.body);
+  if (validationError) return res.status(400).json({ error: validationError });
+
+  try {
+    const result = await enquiryService.updateStatus({
+      id: req.params.id,
+      status: req.body.status,
+      reason: req.body.reason,
+      adminId: req.adminId,
+    });
+    if (result.notFound) return res.status(404).json({ error: "Enquiry not found." });
+    if (result.invalidTransition) {
+      return res.status(409).json({
+        error: `Enquiry status cannot change from ${result.from} to ${result.to}.`,
+      });
+    }
+    if (result.notChanged) {
+      return res.json({ success: true, unchanged: true, id: req.params.id, status: result.status });
+    }
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "UPDATE_INQUIRY_STATUS",
+      details: `Updated enquiry ${req.params.id}: ${result.previousStatus} to ${result.status}`,
+    });
+    return res.json({ success: true, unchanged: false, id: req.params.id, previousStatus: result.previousStatus, status: result.status });
+  } catch {
+    return res.status(503).json({ error: "Enquiry status could not be updated." });
+  }
+});
+
+router.get("/inquiries/:id/history", requireAdmin, async (req, res) => {
+  if (!validateEnquiryId(req.params.id)) return res.status(400).json({ error: "Enquiry ID is invalid." });
+  try {
+    const result = await enquiryService.getHistory(req.params.id);
+    return result.notFound
+      ? res.status(404).json({ error: "Enquiry not found." })
+      : res.json(result.history);
+  } catch {
+    return res.status(503).json({ error: "Enquiry status history is temporarily unavailable." });
+  }
+});
+
+router.post("/inquiries/:id/notes", requireTrustedOrigin, requireAdmin, enquiryMutationLimiter, async (req, res) => {
+  if (!validateEnquiryId(req.params.id)) return res.status(400).json({ error: "Enquiry ID is invalid." });
+  const validationError = validateEnquiryNote(req.body);
+  if (validationError) return res.status(400).json({ error: validationError });
+
+  try {
+    const result = await enquiryService.addNote(req.params.id, req.body.note, req.adminId);
+    if (result.notFound) return res.status(404).json({ error: "Enquiry not found." });
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "ADD_INQUIRY_NOTE",
+      details: `Added an internal note to enquiry ${req.params.id}`,
+    });
+    return res.status(201).json(result.note);
+  } catch {
+    return res.status(503).json({ error: "Enquiry note could not be created." });
+  }
+});
+
+router.get("/inquiries/:id/notes", requireAdmin, async (req, res) => {
+  if (!validateEnquiryId(req.params.id)) return res.status(400).json({ error: "Enquiry ID is invalid." });
+  try {
+    const result = await enquiryService.getNotes(req.params.id);
+    return result.notFound
+      ? res.status(404).json({ error: "Enquiry not found." })
+      : res.json(result.notes);
+  } catch {
+    return res.status(503).json({ error: "Enquiry notes are temporarily unavailable." });
   }
 });
 

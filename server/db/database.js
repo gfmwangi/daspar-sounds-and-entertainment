@@ -1045,18 +1045,171 @@ export class Database {
 
   async addContactInquiry({ name, email, subject, message }) {
     const result = await this.pool.query(
-      `INSERT INTO contact_inquiries(id, name, email, subject, message)
-       VALUES($1, $2, $3, $4, $5)
-       RETURNING id, name, email, subject, message, created_at AS "createdAt"`,
+      `INSERT INTO contact_inquiries(id, name, email, subject, message, status, updated_at)
+       VALUES($1, $2, $3, $4, $5, 'new', NOW())
+       RETURNING id, name, email, subject, message, status,
+                 created_at AS "createdAt", updated_at AS "updatedAt"`,
       [crypto.randomUUID(), name.trim(), email.trim().toLowerCase(), subject.trim(), message.trim()],
     );
-    return { ...result.rows[0], createdAt: mapDate(result.rows[0].createdAt) };
+    return {
+      ...result.rows[0],
+      createdAt: mapDate(result.rows[0].createdAt),
+      updatedAt: mapDate(result.rows[0].updatedAt),
+    };
   }
 
-  async getContactInquiries({ limit = 200 } = {}) {
+  async getContactInquiries({ limit = 100, page = 1, status, search } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number.parseInt(limit, 10) || 100, 200));
+    const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
+    const where = [];
+    const values = [];
+    if (["new", "in_progress", "resolved", "closed"].includes(status)) {
+      values.push(status);
+      where.push(`c.status=$${values.length}`);
+    }
+    if (typeof search === "string" && search.trim()) {
+      const term = search.trim().slice(0, 100).replace(/[\\%_]/g, "\\$&");
+      values.push(term);
+      const parameter = `$${values.length}`;
+      where.push(`(c.name ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\' OR c.email ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\' OR c.subject ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\')`);
+    }
+    values.push(safeLimit);
+    const limitParameter = `$${values.length}`;
+    values.push((safePage - 1) * safeLimit);
+    const offsetParameter = `$${values.length}`;
+    const whereClause = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const result = await this.pool.query(
-      `SELECT id, name, email, subject, message, created_at AS "createdAt"
-       FROM contact_inquiries ORDER BY created_at DESC LIMIT $1`, [Math.max(1, Math.min(Number(limit) || 200, 500))],
+      `SELECT c.id, c.name, c.email, c.subject, c.message, c.status,
+              c.created_at AS "createdAt", c.updated_at AS "updatedAt"
+       FROM contact_inquiries c
+       ${whereClause}
+       ORDER BY c.created_at DESC, c.id
+       LIMIT ${limitParameter} OFFSET ${offsetParameter}`,
+      values,
+    );
+    return result.rows.map((row) => ({
+      ...row,
+      createdAt: mapDate(row.createdAt),
+      updatedAt: mapDate(row.updatedAt),
+    }));
+  }
+
+  async countContactInquiries({ status, search } = {}) {
+    const where = [];
+    const values = [];
+    if (["new", "in_progress", "resolved", "closed"].includes(status)) {
+      values.push(status);
+      where.push(`status=$${values.length}`);
+    }
+    if (typeof search === "string" && search.trim()) {
+      const term = search.trim().slice(0, 100).replace(/[\\%_]/g, "\\$&");
+      values.push(term);
+      const parameter = `$${values.length}`;
+      where.push(`(name ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\' OR email ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\' OR subject ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\')`);
+    }
+    const result = await this.pool.query(
+      `SELECT COUNT(*)::int AS count FROM contact_inquiries
+       ${where.length ? `WHERE ${where.join(" AND ")}` : ""}`,
+      values,
+    );
+    return result.rows[0].count;
+  }
+
+  async getContactInquiryById(id) {
+    const result = await this.pool.query(
+      `SELECT id, name, email, subject, message, status,
+              created_at AS "createdAt", updated_at AS "updatedAt"
+       FROM contact_inquiries
+       WHERE id=$1`,
+      [id],
+    );
+    if (!result.rows[0]) return null;
+    return {
+      ...result.rows[0],
+      createdAt: mapDate(result.rows[0].createdAt),
+      updatedAt: mapDate(result.rows[0].updatedAt),
+    };
+  }
+
+  async updateContactInquiryStatus(id, status, reason, adminId) {
+    return this.transaction(async (client) => {
+      const existing = await client.query(
+        `SELECT id, status FROM contact_inquiries WHERE id=$1 FOR UPDATE`,
+        [id],
+      );
+      if (existing.rowCount === 0) return { notFound: true };
+      const previousStatus = existing.rows[0].status;
+      if (previousStatus === status) return { notChanged: true, previousStatus, status };
+      const allowed = (
+        previousStatus === "new" && ["in_progress", "resolved", "closed"].includes(status)
+      ) || (
+        previousStatus === "in_progress" && ["resolved", "closed"].includes(status)
+      ) || (
+        previousStatus === "resolved" && ["in_progress", "closed"].includes(status)
+      ) || (
+        previousStatus === "closed" && ["in_progress", "resolved"].includes(status)
+      );
+      if (!allowed) {
+        return { invalidTransition: true, previousStatus, status };
+      }
+
+      await client.query(
+        "UPDATE contact_inquiries SET status=$2, updated_at=NOW() WHERE id=$1",
+        [id, status],
+      );
+      await client.query(
+        `INSERT INTO enquiry_status_history
+         (id, enquiry_id, previous_status, new_status, changed_by_admin_id, reason, changed_at)
+         VALUES($1,$2,$3,$4,$5,$6,NOW())`,
+        [crypto.randomUUID(), id, previousStatus, status, adminId, reason || ""],
+      );
+      return { previousStatus, status };
+    });
+  }
+
+  async getContactInquiryHistory(id) {
+    const result = await this.pool.query(
+      `SELECT h.id, h.previous_status AS "previousStatus", h.new_status AS "newStatus",
+              h.changed_by_admin_id AS "adminId", a.email AS "adminEmail",
+              h.reason, h.changed_at AS "changedAt"
+       FROM enquiry_status_history h
+       JOIN admins a ON a.id=h.changed_by_admin_id
+       WHERE h.enquiry_id=$1
+       ORDER BY h.changed_at ASC, h.id ASC`,
+      [id],
+    );
+    return result.rows.map((row) => ({ ...row, changedAt: mapDate(row.changedAt) }));
+  }
+
+  async addContactInquiryNote(id, note, adminId) {
+    return this.transaction(async (client) => {
+      const existing = await client.query("SELECT id FROM contact_inquiries WHERE id=$1 FOR UPDATE", [id]);
+      if (existing.rowCount === 0) return { notFound: true };
+      const result = await client.query(
+        `INSERT INTO enquiry_notes(id, enquiry_id, admin_id, note, created_at)
+         VALUES($1,$2,$3,$4,NOW())
+         RETURNING id, enquiry_id AS "enquiryId", admin_id AS "adminId", note,
+                   created_at AS "createdAt"`,
+        [crypto.randomUUID(), id, adminId, note],
+      );
+      return {
+        note: {
+          ...result.rows[0],
+          createdAt: mapDate(result.rows[0].createdAt),
+        },
+      };
+    });
+  }
+
+  async getContactInquiryNotes(id) {
+    const result = await this.pool.query(
+      `SELECT n.id, n.enquiry_id AS "enquiryId", n.admin_id AS "adminId",
+              a.email AS "adminEmail", n.note, n.created_at AS "createdAt"
+       FROM enquiry_notes n
+       JOIN admins a ON a.id=n.admin_id
+       WHERE n.enquiry_id=$1
+       ORDER BY n.created_at ASC, n.id ASC`,
+      [id],
     );
     return result.rows.map((row) => ({ ...row, createdAt: mapDate(row.createdAt) }));
   }
