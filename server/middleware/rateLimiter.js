@@ -72,6 +72,11 @@ export const imageCleanupLimiter = databaseRateLimiter({
   message: "Too many image cleanup requests. Please wait before trying again.",
 });
 
+export const categoryMutationLimiter = databaseRateLimiter({
+  buckets: [{ key: (req) => `category-mutation-admin:${req.adminId || "unknown"}`, maxHits: 20, windowSeconds: 900 }],
+  message: "Too many category changes. Please wait before trying again.",
+});
+
 export const recoveryLimiter = databaseRateLimiter({
   buckets: [
     { key: (req) => `recovery-ip:${req.ip || "unknown"}`, maxHits: 5, windowSeconds: 900 },

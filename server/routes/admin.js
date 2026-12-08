@@ -8,7 +8,7 @@ import { db } from "../db/database.js";
 import { config } from "../config.js";
 import { verifyPassword } from "../services/authService.js";
 import { requireAdmin, requireTrustedOrigin, COOKIE_NAME, sessionCookieOptions, clearSessionCookie } from "../security/session.js";
-import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter } from "../middleware/rateLimiter.js";
+import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter, categoryMutationLimiter } from "../middleware/rateLimiter.js";
 import { uploadProductImages } from "../middleware/upload.js";
 import { isSetupAuthorizationValid } from "../security/setupAuthorization.js";
 import { retryPendingCloudinaryDeletions } from "../services/cloudinaryCleanup.js";
@@ -340,6 +340,126 @@ router.get("/stats", requireAdmin, async (req, res) => {
     return res.json(await db.getStats());
   } catch {
     return res.status(503).json({ error: "Dashboard statistics are temporarily unavailable." });
+  }
+});
+
+function validateCategory(input, { partial = false } = {}) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "Category information is invalid.";
+  if (!partial || input.label !== undefined) {
+    if (typeof input.label !== "string" || !input.label.trim() || input.label.trim().length > 120) {
+      return "Category label must contain 1 to 120 characters.";
+    }
+  }
+  if (!partial || input.categoryGroup !== undefined) {
+    if (typeof input.categoryGroup !== "string" || !input.categoryGroup.trim() || input.categoryGroup.trim().length > 80) {
+      return "Category group must contain 1 to 80 characters.";
+    }
+  }
+  return null;
+}
+
+router.get("/categories", requireAdmin, async (_req, res) => {
+  try {
+    return res.json(await db.getCategories());
+  } catch {
+    return res.status(503).json({ error: "Categories are temporarily unavailable." });
+  }
+});
+
+router.post("/categories", requireTrustedOrigin, requireAdmin, categoryMutationLimiter, async (req, res) => {
+  const input = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+  if (Object.keys(input).some((key) => !["label", "categoryGroup"].includes(key))) {
+    return res.status(400).json({ error: "Only category label and category group can be submitted." });
+  }
+  const validationError = validateCategory(input);
+  if (validationError) return res.status(400).json({ error: validationError });
+
+  try {
+    const result = await db.createCategory({
+      label: input.label,
+      categoryGroup: input.categoryGroup,
+    });
+    if (result.conflict === "duplicate_label") {
+      return res.status(409).json({ error: "A category with this label already exists.", category: result.category });
+    }
+    if (result.conflict) {
+      return res.status(409).json({ error: "A category with this ID already exists." });
+    }
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "CREATE_CATEGORY",
+      details: `Created category: ${result.category.label} (${result.category.id})`,
+    });
+    return res.status(201).json(result.category);
+  } catch (error) {
+    if (error.code === "23505") {
+      return res.status(409).json({ error: "Category ID or sort order conflicts with an existing category." });
+    }
+    return res.status(503).json({ error: "The category could not be created." });
+  }
+});
+
+router.patch("/categories/:id", requireTrustedOrigin, requireAdmin, categoryMutationLimiter, async (req, res) => {
+  const categoryId = req.params.id;
+  if (categoryId.length > 80) return res.status(400).json({ error: "Category ID is invalid." });
+  const input = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+  if (Object.keys(input).length === 0) {
+    return res.status(400).json({ error: "Provide a category label or category group to update." });
+  }
+  if (Object.keys(input).some((key) => !["label", "categoryGroup"].includes(key))) {
+    return res.status(400).json({ error: "Only category label and category group can be updated." });
+  }
+  const validationError = validateCategory(input, { partial: true });
+  if (validationError) return res.status(400).json({ error: validationError });
+
+  try {
+    const result = await db.updateCategory(categoryId, input);
+    if (result.notFound) return res.status(404).json({ error: "Category not found." });
+    if (result.conflict === "duplicate_label") {
+      return res.status(409).json({ error: "Another category already uses this label." });
+    }
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "UPDATE_CATEGORY",
+      details: `Updated category: ${result.category.label} (${result.category.id})`,
+    });
+    return res.json(result.category);
+  } catch (error) {
+    if (error.code === "23505") {
+      return res.status(409).json({ error: "The category update conflicts with an existing category." });
+    }
+    return res.status(503).json({ error: "The category could not be updated." });
+  }
+});
+
+router.delete("/categories/:id", requireTrustedOrigin, requireAdmin, categoryMutationLimiter, async (req, res) => {
+  const categoryId = req.params.id;
+  if (categoryId.length > 80) return res.status(400).json({ error: "Category ID is invalid." });
+
+  try {
+    const result = await db.deleteCategory(categoryId);
+    if (result.notFound) return res.status(404).json({ error: "Category not found." });
+    if (result.conflict === "category_in_use") {
+      return res.status(409).json({
+        error: `Category cannot be deleted because ${result.productCount} product(s) reference it.`,
+        productCount: result.productCount,
+        category: result.category,
+      });
+    }
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "DELETE_CATEGORY",
+      details: `Deleted category: ${result.category.label} (${result.category.id})`,
+    });
+    return res.json({ success: true, deletedId: categoryId });
+  } catch (error) {
+    if (error.code === "23503") {
+      return res.status(409).json({ error: "Category cannot be deleted because products reference it." });
+    }
+    return res.status(503).json({ error: "The category could not be deleted." });
   }
 });
 
