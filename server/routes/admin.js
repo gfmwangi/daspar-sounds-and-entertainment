@@ -8,12 +8,23 @@ import { db } from "../db/database.js";
 import { config } from "../config.js";
 import { verifyPassword } from "../services/authService.js";
 import { requireAdmin, requireTrustedOrigin, COOKIE_NAME, sessionCookieOptions, clearSessionCookie } from "../security/session.js";
-import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter, categoryMutationLimiter, serviceMutationLimiter, enquiryMutationLimiter } from "../middleware/rateLimiter.js";
+import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter, categoryMutationLimiter, serviceMutationLimiter, enquiryMutationLimiter, orderMutationLimiter } from "../middleware/rateLimiter.js";
 import { uploadProductImages } from "../middleware/upload.js";
 import { isSetupAuthorizationValid } from "../security/setupAuthorization.js";
 import { retryPendingCloudinaryDeletions } from "../services/cloudinaryCleanup.js";
 import { serviceService, validateServiceCreate, validateServiceUpdate, validateServiceId } from "../services/serviceService.js";
 import { enquiryService, validateEnquiryId, validateEnquiryListQuery, validateStatusUpdate, validateEnquiryNote } from "../services/enquiryService.js";
+import {
+  orderService,
+  validateUuid,
+  validateCreateOrder,
+  validateUpdateOrder,
+  validateOrderStatusUpdate,
+  validateOrderNote,
+  validateOrderListQuery,
+  isAllowedOrderTransition,
+  parseMoney,
+} from "../services/orderService.js";
 
 const router = express.Router();
 const allowedImageTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
@@ -555,6 +566,195 @@ router.delete("/services/:id", requireTrustedOrigin, requireAdmin, serviceMutati
     return res.json({ success: true, deletedId: req.params.id });
   } catch {
     return res.status(503).json({ error: "The service could not be deleted." });
+  }
+});
+
+router.get("/orders", requireAdmin, async (req, res) => {
+  const validationError = validateOrderListQuery(req.query);
+  if (validationError) return res.status(400).json({ error: validationError });
+  const page = Number.parseInt(String(req.query.page ?? "1"), 10);
+  const limit = Number.parseInt(String(req.query.pageSize ?? req.query.limit ?? "100"), 10);
+  try {
+    const options = {
+      page,
+      limit,
+      status: typeof req.query.status === "string" ? req.query.status : undefined,
+      search: typeof req.query.search === "string" ? req.query.search.trim().slice(0, 100) : "",
+      createdFrom: req.query.createdFrom,
+      createdTo: req.query.createdTo,
+    };
+    const [orders, total] = await Promise.all([
+      orderService.list(options),
+      orderService.count(options),
+    ]);
+    res.setHeader("X-Total-Count", String(total));
+    res.setHeader("X-Page", String(page));
+    res.setHeader("X-Page-Size", String(limit));
+    res.setHeader("X-Total-Pages", String(Math.max(1, Math.ceil(total / limit))));
+    return res.json(orders);
+  } catch {
+    return res.status(503).json({ error: "Orders are temporarily unavailable." });
+  }
+});
+
+router.get("/orders/:id", requireAdmin, async (req, res) => {
+  if (!validateUuid(req.params.id)) return res.status(400).json({ error: "Order ID is invalid." });
+  try {
+    const order = await orderService.getById(req.params.id);
+    return order ? res.json(order) : res.status(404).json({ error: "Order not found." });
+  } catch {
+    return res.status(503).json({ error: "Order details are temporarily unavailable." });
+  }
+});
+
+router.post("/orders", requireTrustedOrigin, requireAdmin, orderMutationLimiter, async (req, res) => {
+  const validationError = validateCreateOrder(req.body);
+  if (validationError) return res.status(400).json({ error: validationError });
+  const normalized = {
+    ...req.body,
+    additionalCostAmount: req.body.additionalCostAmount === undefined ? "0.00" : parseMoney(req.body.additionalCostAmount),
+    currency: req.body.currency || "KES",
+  };
+  normalized.items = req.body.items.map((item) => ({
+    ...item,
+    unitPrice: parseMoney(item.unitPrice),
+  }));
+  try {
+    const result = await orderService.create(normalized, req.adminId);
+    if (result.invalidProduct) return res.status(400).json({ error: "One or more order items reference an unknown product." });
+    if (result.invalidMoney) return res.status(400).json({ error: "One or more order amounts are invalid." });
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "CREATE_ORDER",
+      details: `Created order ${result.order.orderNumber} (${result.order.id})`,
+    });
+    const createdOrder = await orderService.getById(result.order.id).catch(() => null);
+    return res.status(201).json(createdOrder || result.order);
+  } catch (error) {
+    if (error.code === "23505") return res.status(409).json({ error: "The order or order reference conflicts with an existing record." });
+    return res.status(503).json({ error: "The order could not be created." });
+  }
+});
+
+router.patch("/orders/:id", requireTrustedOrigin, requireAdmin, orderMutationLimiter, async (req, res) => {
+  if (!validateUuid(req.params.id)) return res.status(400).json({ error: "Order ID is invalid." });
+  const validationError = validateUpdateOrder(req.body);
+  if (validationError) return res.status(400).json({ error: validationError });
+  const updates = { ...req.body };
+  if (updates.additionalCostAmount !== undefined) updates.additionalCostAmount = parseMoney(updates.additionalCostAmount);
+  try {
+    const result = await orderService.update(req.params.id, updates);
+    if (result.notFound) return res.status(404).json({ error: "Order not found." });
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "UPDATE_ORDER",
+      details: `Updated order ${req.params.id}`,
+    });
+    const order = await orderService.getById(req.params.id);
+    return res.json(order);
+  } catch {
+    return res.status(503).json({ error: "The order could not be updated." });
+  }
+});
+
+router.post("/enquiries/:id/convert-to-order", requireTrustedOrigin, requireAdmin, orderMutationLimiter, async (req, res) => {
+  if (!validateUuid(req.params.id)) return res.status(400).json({ error: "Enquiry ID is invalid." });
+  const validationError = validateCreateOrder(req.body);
+  if (validationError) return res.status(400).json({ error: validationError });
+  const normalized = {
+    ...req.body,
+    additionalCostAmount: req.body.additionalCostAmount === undefined ? "0.00" : parseMoney(req.body.additionalCostAmount),
+    currency: req.body.currency || "KES",
+  };
+  normalized.items = req.body.items.map((item) => ({
+    ...item,
+    unitPrice: parseMoney(item.unitPrice),
+  }));
+  try {
+    const result = await orderService.convertFromEnquiry(req.params.id, normalized, req.adminId);
+    if (result.notFound) return res.status(404).json({ error: "Enquiry not found." });
+    if (result.duplicate) return res.status(409).json({ error: "This enquiry has already been converted to an order." });
+    if (result.invalidProduct) return res.status(400).json({ error: "One or more order items reference an unknown product." });
+    if (result.invalidMoney) return res.status(400).json({ error: "One or more order amounts are invalid." });
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "CONVERT_INQUIRY_TO_ORDER",
+      details: `Converted enquiry ${req.params.id} to order ${result.order.orderNumber} (${result.order.id})`,
+    });
+    const convertedOrder = await orderService.getById(result.order.id).catch(() => null);
+    return res.status(201).json(convertedOrder || result.order);
+  } catch (error) {
+    if (error.code === "23505") return res.status(409).json({ error: "This enquiry has already been converted to an order." });
+    return res.status(503).json({ error: "The enquiry could not be converted to an order." });
+  }
+});
+
+router.patch("/orders/:id/status", requireTrustedOrigin, requireAdmin, orderMutationLimiter, async (req, res) => {
+  if (!validateUuid(req.params.id)) return res.status(400).json({ error: "Order ID is invalid." });
+  const validationError = validateOrderStatusUpdate(req.body);
+  if (validationError) return res.status(400).json({ error: validationError });
+  try {
+    const result = await orderService.updateStatus(req.params.id, req.body.status, String(req.body.reason || "").trim(), req.adminId);
+    if (result.notFound) return res.status(404).json({ error: "Order not found." });
+    if (result.invalidTransition) {
+      return res.status(409).json({ error: `Order status cannot change from ${result.previousStatus || result.fromStatus} to ${result.status || result.toStatus}.` });
+    }
+    if (result.notChanged) {
+      return res.json({ success: true, unchanged: true, id: req.params.id, status: result.status });
+    }
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "UPDATE_ORDER_STATUS",
+      details: `Updated order ${req.params.id}: ${result.previousStatus} to ${result.status}`,
+    });
+    return res.json({ success: true, unchanged: false, id: req.params.id, previousStatus: result.previousStatus, status: result.status });
+  } catch {
+    return res.status(503).json({ error: "Order status could not be updated." });
+  }
+});
+
+router.get("/orders/:id/history", requireAdmin, async (req, res) => {
+  if (!validateUuid(req.params.id)) return res.status(400).json({ error: "Order ID is invalid." });
+  try {
+    const order = await orderService.getById(req.params.id);
+    if (!order) return res.status(404).json({ error: "Order not found." });
+    return res.json(await orderService.getHistory(req.params.id));
+  } catch {
+    return res.status(503).json({ error: "Order status history is temporarily unavailable." });
+  }
+});
+
+router.post("/orders/:id/notes", requireTrustedOrigin, requireAdmin, orderMutationLimiter, async (req, res) => {
+  if (!validateUuid(req.params.id)) return res.status(400).json({ error: "Order ID is invalid." });
+  const validationError = validateOrderNote(req.body);
+  if (validationError) return res.status(400).json({ error: validationError });
+  try {
+    const result = await orderService.addNote(req.params.id, req.body.note, req.adminId);
+    if (result.notFound) return res.status(404).json({ error: "Order not found." });
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "ADD_ORDER_NOTE",
+      details: `Added an internal note to order ${req.params.id}`,
+    });
+    return res.status(201).json(result.note);
+  } catch {
+    return res.status(503).json({ error: "Order note could not be created." });
+  }
+});
+
+router.get("/orders/:id/notes", requireAdmin, async (req, res) => {
+  if (!validateUuid(req.params.id)) return res.status(400).json({ error: "Order ID is invalid." });
+  try {
+    const order = await orderService.getById(req.params.id);
+    if (!order) return res.status(404).json({ error: "Order not found." });
+    return res.json(await orderService.getNotes(req.params.id));
+  } catch {
+    return res.status(503).json({ error: "Order notes are temporarily unavailable." });
   }
 });
 

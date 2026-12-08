@@ -7,6 +7,7 @@ import { runMigrations } from "./migrate.js";
 
 const { Pool } = pg;
 const SEED_KEY = "catalog-source-2026-10";
+const ORDER_STATUSES = ["draft","confirmed","preparing","ready","out_for_delivery","delivered","cancelled"];
 
 const productColumns = `
   id, name, category_id AS "categoryId", category_label AS "categoryLabel",
@@ -62,6 +63,23 @@ function matchesRecoveryKey(candidate, storedHash) {
 
 function mapDate(value) {
   return value instanceof Date ? value.toISOString() : value;
+}
+
+function toCents(value) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  if (!/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(text)) return null;
+  const [whole, fraction = ""] = text.split(".");
+  return Number(whole) * 100 + Number((fraction + "00").slice(0, 2));
+}
+
+function centsToMoney(cents) {
+  return `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")}`;
+}
+
+function toMoney(value) {
+  const cents = toCents(value);
+  return cents === null ? null : centsToMoney(cents);
 }
 
 function mapProduct(row) {
@@ -1209,6 +1227,448 @@ export class Database {
        JOIN admins a ON a.id=n.admin_id
        WHERE n.enquiry_id=$1
        ORDER BY n.created_at ASC, n.id ASC`,
+      [id],
+    );
+    return result.rows.map((row) => ({ ...row, createdAt: mapDate(row.createdAt) }));
+  }
+
+  async createOrder(input, adminId) {
+    return this.transaction((client) => this.createOrderUsingClient(client, input, adminId, null));
+  }
+
+  async createOrderUsingClient(client, input, adminId, sourceInquiryId) {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["daspar:order-create"]);
+      if (sourceInquiryId) {
+        const enquiry = await client.query(
+          "SELECT id FROM contact_inquiries WHERE id=$1",
+          [sourceInquiryId],
+        );
+        if (!enquiry.rowCount) return { notFound: true };
+        const duplicate = await client.query(
+          "SELECT id FROM orders WHERE source_inquiry_id=$1 LIMIT 1",
+          [sourceInquiryId],
+        );
+        if (duplicate.rowCount) return { duplicate: true };
+      }
+
+      const customer = input.customer;
+      const additionalCost = toMoney(input.additionalCostAmount === undefined ? "0.00" : input.additionalCostAmount);
+      let subtotalCents = 0;
+      const snapshots = [];
+      for (const item of input.items) {
+        const product = await client.query(
+          `SELECT id,name,category_label AS "categoryLabel",description,specifications
+           FROM products WHERE id=$1`,
+          [item.productId],
+        );
+        if (!product.rowCount) return { invalidProduct: item.productId };
+        const unitPrice = toMoney(item.unitPrice);
+        if (unitPrice === null) return { invalidMoney: true };
+        const lineCents = toCents(unitPrice) * item.quantity;
+        subtotalCents += lineCents;
+        snapshots.push({
+          productId: product.rows[0].id,
+          productName: product.rows[0].name,
+          categoryName: product.rows[0].categoryLabel,
+          description: product.rows[0].description || "",
+          specifications: product.rows[0].specifications || [],
+          quantity: item.quantity,
+          unitPrice: centsToMoney(toCents(unitPrice)),
+          lineTotal: centsToMoney(lineCents),
+        });
+      }
+
+      const subtotal = centsToMoney(subtotalCents);
+      const total = centsToMoney(subtotalCents + toCents(additionalCost));
+      const delivery = input.delivery || {};
+      let order;
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        const orderNumber = `DASPAR-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+        const orderId = crypto.randomUUID();
+        try {
+          const result = await client.query(
+            `INSERT INTO orders(
+              id,order_number,customer_name,customer_email,customer_phone,
+              source_inquiry_id,status,currency,subtotal_amount,
+              additional_cost_amount,total_amount,delivery_location,
+              delivery_address,delivery_notes,created_at,updated_at
+            ) VALUES(
+              $1,$2,$3,$4,$5,$6,'draft',$7,$8,$9,$10,$11,$12,$13,NOW(),NOW()
+            ) RETURNING id,order_number AS "orderNumber",customer_name AS "customerName",
+                        customer_email AS "customerEmail",customer_phone AS "customerPhone",
+                        source_inquiry_id AS "sourceInquiryId",status,currency,
+                        subtotal_amount AS "subtotalAmount",
+                        additional_cost_amount AS "additionalCostAmount",
+                        total_amount AS "totalAmount",
+                        delivery_location AS "deliveryLocation",
+                        delivery_address AS "deliveryAddress",
+                        delivery_notes AS "deliveryNotes",
+                        created_at AS "createdAt",updated_at AS "updatedAt"`,
+            [
+              orderId,
+              orderNumber,
+              customer.name.trim(),
+              customer.email ? String(customer.email).trim().toLowerCase() : null,
+              customer.phone.trim(),
+              sourceInquiryId,
+              input.currency || "KES",
+              subtotal,
+              additionalCost,
+              total,
+              delivery.location ? String(delivery.location).trim() : null,
+              delivery.address ? String(delivery.address).trim() : null,
+              delivery.notes ? String(delivery.notes).trim() : "",
+            ],
+          );
+          order = result.rows[0];
+          break;
+        } catch (error) {
+          if (error.code !== "23505" || attempt === 9) throw error;
+        }
+      }
+      if (!order) throw new Error("Could not allocate a unique order number.");
+
+      for (const snapshot of snapshots) {
+        await client.query(
+          `INSERT INTO order_items(
+            id,order_id,product_id_snapshot,product_name_snapshot,
+            category_name_snapshot,description_snapshot,specifications_snapshot,
+            quantity,unit_price,line_total,created_at
+          ) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,NOW())`,
+          [
+            crypto.randomUUID(),
+            order.id,
+            snapshot.productId,
+            snapshot.productName,
+            snapshot.categoryName,
+            snapshot.description,
+            JSON.stringify(snapshot.specifications),
+            snapshot.quantity,
+            snapshot.unitPrice,
+            snapshot.lineTotal,
+          ],
+        );
+      }
+      await client.query(
+        `INSERT INTO order_status_history(
+          id,order_id,from_status,to_status,changed_by_admin_id,reason,changed_at
+        ) VALUES($1,$2,NULL,'draft',$3,'Order created',NOW())`,
+        [crypto.randomUUID(), order.id, adminId],
+      );
+      return { order };
+  }
+
+  async convertEnquiryToOrder(enquiryId, input, adminId) {
+    return this.transaction(async (client) => {
+      const enquiry = await client.query(
+        "SELECT id,status FROM contact_inquiries WHERE id=$1 FOR UPDATE",
+        [enquiryId],
+      );
+      if (!enquiry.rowCount) return { notFound: true };
+      const duplicate = await client.query(
+        "SELECT id FROM orders WHERE source_inquiry_id=$1 LIMIT 1",
+        [enquiryId],
+      );
+      if (duplicate.rowCount) return { duplicate: true };
+      const result = await this.createOrderUsingClient(client, input, adminId, enquiryId);
+      if (result.notFound || result.duplicate || result.invalidProduct || result.invalidMoney) return result;
+
+      if (["new", "in_progress"].includes(enquiry.rows[0].status)) {
+        const previousStatus = enquiry.rows[0].status;
+        await client.query(
+          "UPDATE contact_inquiries SET status='resolved',updated_at=NOW() WHERE id=$1",
+          [enquiryId],
+        );
+        await client.query(
+          `INSERT INTO enquiry_status_history(
+            id,enquiry_id,previous_status,new_status,changed_by_admin_id,reason,changed_at
+          ) VALUES($1,$2,$3,'resolved',$4,'Enquiry converted to order',NOW())`,
+          [crypto.randomUUID(), enquiryId, previousStatus, adminId],
+        );
+      }
+      return result;
+    });
+  }
+
+  async getOrders({ page = 1, limit = 100, status, search, createdFrom, createdTo } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number.parseInt(limit, 10) || 100, 200));
+    const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
+    const where = [];
+    const values = [];
+    if (ORDER_STATUSES.includes(status)) {
+      values.push(status);
+      where.push(`o.status=$${values.length}`);
+    }
+    if (typeof search === "string" && search.trim()) {
+      const term = search.trim().slice(0, 100).replace(/[\\%_]/g, "\\$&");
+      values.push(term);
+      const parameter = `$${values.length}`;
+      where.push(`(o.order_number ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\'
+        OR o.customer_name ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\'
+        OR COALESCE(o.customer_email,'') ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\'
+        OR o.customer_phone ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\')`);
+    }
+    if (createdFrom) {
+      values.push(createdFrom);
+      where.push(`o.created_at>=${`$${values.length}`}::timestamptz`);
+    }
+    if (createdTo) {
+      values.push(createdTo);
+      where.push(`o.created_at<=${`$${values.length}`}::timestamptz`);
+    }
+    values.push(safeLimit);
+    const limitParameter = `$${values.length}`;
+    values.push((safePage - 1) * safeLimit);
+    const offsetParameter = `$${values.length}`;
+    const result = await this.pool.query(
+      `SELECT o.id,o.order_number AS "orderNumber",o.customer_name AS "customerName",
+              o.customer_email AS "customerEmail",o.customer_phone AS "customerPhone",
+              o.source_inquiry_id AS "sourceInquiryId",o.status,o.currency,
+              o.subtotal_amount AS "subtotalAmount",
+              o.additional_cost_amount AS "additionalCostAmount",
+              o.total_amount AS "totalAmount",
+              o.delivery_location AS "deliveryLocation",
+              o.delivery_address AS "deliveryAddress",o.delivery_notes AS "deliveryNotes",
+              o.created_at AS "createdAt",o.updated_at AS "updatedAt"
+       FROM orders o
+       ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+       ORDER BY o.created_at DESC,o.id
+       LIMIT ${limitParameter} OFFSET ${offsetParameter}`,
+      values,
+    );
+    return result.rows.map((row) => ({
+      ...row,
+      createdAt: mapDate(row.createdAt),
+      updatedAt: mapDate(row.updatedAt),
+    }));
+  }
+
+  async countOrders({ status, search, createdFrom, createdTo } = {}) {
+    const where = [];
+    const values = [];
+    if (ORDER_STATUSES.includes(status)) {
+      values.push(status);
+      where.push(`status=$${values.length}`);
+    }
+    if (typeof search === "string" && search.trim()) {
+      const term = search.trim().slice(0, 100).replace(/[\\%_]/g, "\\$&");
+      values.push(term);
+      const parameter = `$${values.length}`;
+      where.push(`(order_number ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\'
+        OR customer_name ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\'
+        OR COALESCE(customer_email,'') ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\'
+        OR customer_phone ILIKE '%' || ${parameter} || '%' ESCAPE E'\\\\')`);
+    }
+    if (createdFrom) {
+      values.push(createdFrom);
+      where.push(`created_at>=${`$${values.length}`}::timestamptz`);
+    }
+    if (createdTo) {
+      values.push(createdTo);
+      where.push(`created_at<=${`$${values.length}`}::timestamptz`);
+    }
+    const result = await this.pool.query(
+      `SELECT COUNT(*)::int AS count FROM orders
+       ${where.length ? `WHERE ${where.join(" AND ")}` : ""}`,
+      values,
+    );
+    return result.rows[0].count;
+  }
+
+  async getOrderById(id) {
+    const orderResult = await this.pool.query(
+      `SELECT o.id,o.order_number AS "orderNumber",o.customer_name AS "customerName",
+              o.customer_email AS "customerEmail",o.customer_phone AS "customerPhone",
+              o.source_inquiry_id AS "sourceInquiryId",o.status,o.currency,
+              o.subtotal_amount AS "subtotalAmount",
+              o.additional_cost_amount AS "additionalCostAmount",
+              o.total_amount AS "totalAmount",
+              o.delivery_location AS "deliveryLocation",
+              o.delivery_address AS "deliveryAddress",o.delivery_notes AS "deliveryNotes",
+              o.created_at AS "createdAt",o.updated_at AS "updatedAt",
+              ci.name AS "sourceInquiryName",ci.email AS "sourceInquiryEmail",
+              ci.subject AS "sourceInquirySubject"
+       FROM orders o
+       LEFT JOIN contact_inquiries ci ON ci.id=o.source_inquiry_id
+       WHERE o.id=$1`,
+      [id],
+    );
+    if (!orderResult.rows[0]) return null;
+    const items = await this.pool.query(
+      `SELECT id,product_id_snapshot AS "productId",
+              product_name_snapshot AS "productName",
+              category_name_snapshot AS "categoryName",
+              description_snapshot AS "description",
+              specifications_snapshot AS "specifications",
+              quantity,unit_price AS "unitPrice",line_total AS "lineTotal",
+              created_at AS "createdAt"
+       FROM order_items
+       WHERE order_id=$1
+       ORDER BY created_at,id`,
+      [id],
+    );
+    const row = orderResult.rows[0];
+    const sourceInquiryId = row.sourceInquiryId;
+    const {
+      sourceInquiryName,
+      sourceInquiryEmail,
+      sourceInquirySubject,
+      ...orderFields
+    } = row;
+    return {
+      ...orderFields,
+      sourceInquiry: sourceInquiryId ? {
+        id: sourceInquiryId,
+        name: sourceInquiryName,
+        email: sourceInquiryEmail,
+        subject: sourceInquirySubject,
+      } : null,
+      items: items.rows.map((item) => ({
+        ...item,
+        createdAt: mapDate(item.createdAt),
+      })),
+      createdAt: mapDate(row.createdAt),
+      updatedAt: mapDate(row.updatedAt),
+    };
+  }
+
+  async updateOrder(id, updates) {
+    return this.transaction(async (client) => {
+      const existing = await client.query(
+        `SELECT id,subtotal_amount AS "subtotalAmount",additional_cost_amount AS "additionalCostAmount",
+                currency,customer_name AS "customerName",customer_email AS "customerEmail",
+                customer_phone AS "customerPhone",delivery_location AS "deliveryLocation",
+                delivery_address AS "deliveryAddress",delivery_notes AS "deliveryNotes"
+         FROM orders WHERE id=$1 FOR UPDATE`,
+        [id],
+      );
+      if (!existing.rowCount) return { notFound: true };
+      const current = existing.rows[0];
+      const additionalCost = updates.additionalCostAmount === undefined
+        ? current.additionalCostAmount
+        : toMoney(updates.additionalCostAmount);
+      const currency = updates.currency === undefined ? current.currency : updates.currency;
+      const additionalCents = toCents(additionalCost);
+      const subtotalCents = toCents(current.subtotalAmount);
+      const total = centsToMoney(subtotalCents + additionalCents);
+      const customerName = updates.customer?.name ?? updates.customerName ?? current.customerName;
+      const customerEmail = updates.customer?.email ?? updates.customerEmail;
+      const customerEmailValue = customerEmail === undefined
+        ? current.customerEmail
+        : (customerEmail === null || customerEmail === "" ? null : String(customerEmail).trim().toLowerCase());
+      const customerPhone = updates.customer?.phone ?? updates.customerPhone ?? current.customerPhone;
+      const deliveryLocation = updates.delivery?.location ?? updates.deliveryLocation;
+      const deliveryLocationValue = deliveryLocation === undefined
+        ? current.deliveryLocation
+        : (deliveryLocation === "" ? null : String(deliveryLocation).trim());
+      const deliveryAddress = updates.delivery?.address ?? updates.deliveryAddress;
+      const deliveryAddressValue = deliveryAddress === undefined
+        ? current.deliveryAddress
+        : (deliveryAddress === "" ? null : String(deliveryAddress).trim());
+      const deliveryNotes = updates.delivery?.notes ?? updates.deliveryNotes;
+      const deliveryNotesValue = deliveryNotes === undefined ? current.deliveryNotes : String(deliveryNotes).trim();
+
+      const result = await client.query(
+        `UPDATE orders SET
+          customer_name=$2,
+          customer_email=$3,
+          customer_phone=$4,
+          currency=$5,
+          additional_cost_amount=$6,
+          total_amount=$7,
+          delivery_location=$8,
+          delivery_address=$9,
+          delivery_notes=$10,
+          updated_at=NOW()
+         WHERE id=$1
+         RETURNING id`,
+        [
+          id,
+          customerName,
+          customerEmailValue,
+          customerPhone,
+          currency,
+          additionalCost,
+          total,
+          deliveryLocationValue,
+          deliveryAddressValue,
+          deliveryNotesValue,
+        ],
+      );
+      return { updated: true };
+    });
+  }
+
+  async updateOrderStatus(id, status, reason, adminId) {
+    return this.transaction(async (client) => {
+      const existing = await client.query(
+        "SELECT id,status FROM orders WHERE id=$1 FOR UPDATE",
+        [id],
+      );
+      if (!existing.rowCount) return { notFound: true };
+      const previousStatus = existing.rows[0].status;
+      if (previousStatus === status) return { notChanged: true, previousStatus, status };
+      const allowed = (
+        previousStatus === "draft" && ["confirmed", "cancelled"].includes(status)
+      ) || (
+        previousStatus === "confirmed" && ["preparing", "cancelled"].includes(status)
+      ) || (
+        previousStatus === "preparing" && status === "ready"
+      ) || (
+        previousStatus === "ready" && ["out_for_delivery", "delivered"].includes(status)
+      ) || (
+        previousStatus === "out_for_delivery" && status === "delivered"
+      );
+      if (!allowed) return { invalidTransition: true, previousStatus, status };
+      await client.query(
+        "UPDATE orders SET status=$2,updated_at=NOW() WHERE id=$1",
+        [id, status],
+      );
+      await client.query(
+        `INSERT INTO order_status_history(
+          id,order_id,from_status,to_status,changed_by_admin_id,reason,changed_at
+        ) VALUES($1,$2,$3,$4,$5,$6,NOW())`,
+        [crypto.randomUUID(), id, previousStatus, status, adminId, reason || ""],
+      );
+      return { previousStatus, status };
+    });
+  }
+
+  async getOrderHistory(id) {
+    const result = await this.pool.query(
+      `SELECT h.id,h.from_status AS "fromStatus",h.to_status AS "toStatus",
+              h.changed_by_admin_id AS "adminId",a.email AS "adminEmail",
+              h.reason,h.changed_at AS "changedAt"
+       FROM order_status_history h
+       JOIN admins a ON a.id=h.changed_by_admin_id
+       WHERE h.order_id=$1
+       ORDER BY h.changed_at ASC,h.id ASC`,
+      [id],
+    );
+    return result.rows.map((row) => ({ ...row, changedAt: mapDate(row.changedAt) }));
+  }
+
+  async addOrderNote(id, note, adminId) {
+    return this.transaction(async (client) => {
+      const existing = await client.query("SELECT id FROM orders WHERE id=$1 FOR UPDATE", [id]);
+      if (!existing.rowCount) return { notFound: true };
+      const result = await client.query(
+        `INSERT INTO order_notes(id,order_id,admin_id,note,created_at)
+         VALUES($1,$2,$3,$4,NOW())
+         RETURNING id,order_id AS "orderId",admin_id AS "adminId",note,created_at AS "createdAt"`,
+        [crypto.randomUUID(), id, adminId, note],
+      );
+      return { note: { ...result.rows[0], createdAt: mapDate(result.rows[0].createdAt) } };
+    });
+  }
+
+  async getOrderNotes(id) {
+    const result = await this.pool.query(
+      `SELECT n.id,n.order_id AS "orderId",n.admin_id AS "adminId",
+              a.email AS "adminEmail",n.note,n.created_at AS "createdAt"
+       FROM order_notes n JOIN admins a ON a.id=n.admin_id
+       WHERE n.order_id=$1
+       ORDER BY n.created_at ASC,n.id ASC`,
       [id],
     );
     return result.rows.map((row) => ({ ...row, createdAt: mapDate(row.createdAt) }));
