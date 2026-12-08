@@ -25,6 +25,24 @@ The catalogue seed comes from `client/src/data/products.js` and is recorded in `
 | `rate_limit_events` | Hashed rate-limit bucket and event time used by database-backed request limits. |
 | `catalog_seed_runs` | Idempotency record and counts for initial catalogue seeding. |
 | `services` | Public service catalogue with stable IDs, unique slugs, positive sort order, active state, and timestamps. |
+| `enquiry_status_history` | Append-only lifecycle transitions for enquiries, including previous/new status, administrator, reason, and timestamp. |
+| `enquiry_notes` | Private append-only administrator notes linked to enquiries and administrators. |
+
+### Enquiry lifecycle fields
+
+`contact_inquiries` is extended with:
+
+```sql
+status TEXT NOT NULL DEFAULT 'new'
+  CHECK (status IN ('new', 'in_progress', 'resolved', 'closed'))
+updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+```
+
+Migration `009_enquiry_lifecycle.sql` backfills existing rows to `status='new'` and sets `updated_at` to `created_at` where it was previously absent.
+
+`enquiry_status_history` stores append-only transitions and is protected against updates/deletes by PostgreSQL triggers. It references both the enquiry and administrator responsible.
+
+`enquiry_notes` stores append-only private administrator notes. It is protected against updates/deletes by PostgreSQL triggers and has no public API or public response field.
 
 The `services` table has this structure:
 
@@ -70,6 +88,7 @@ The JSONB `products.images` array is the ordered public image URL list. `product
 | 006 | `006_legacy_cloudinary_cleanup_uncertain.sql` | Reclassifies older ambiguous queue rows as uncertain uploads while preserving their history. |
 | 007 | `007_uncertain_cloudinary_cleanup_default.sql` | Locks and reclassifies remaining legacy rows, then defaults new queue rows to `uncertain_upload` unless code states otherwise. |
 | 008 | `008_services.sql` | Creates the services table and indexes, adds positive sort-order validation, and idempotently seeds seven initial DASPAR services. |
+| 009 | `009_enquiry_lifecycle.sql` | Extends `contact_inquiries` with lifecycle status and updated timestamps, creates append-only status-history and private-note tables, indexes, constraints, and append-only protections. |
 
 Migration `007` deliberately preserves queue retry metadata. Migration tests require the local isolated database `daspar_test_isolated` at `127.0.0.1:5432` and verify migration history before running. Never run that test against another database.
 

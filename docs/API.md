@@ -21,6 +21,8 @@ The public router is mounted at both `/api/public` and `/api`, so both route pre
 
 Contact JSON fields are `name`, `email`, `subject`, and `message`. Limits are name 1–120 characters, email up to 254 characters, subject 1–160 characters, and message 1–10,000 characters. Successful provider acceptance returns `201` with `success: true`; it confirms provider acceptance, not delivery to an inbox. The inquiry row is inserted before the email request, so a provider/configuration failure can return `503` even though the row has already been saved. A database insert failure returns `503` and reports that saving failed.
 
+Newly submitted enquiries receive lifecycle status `new`. Public inquiry responses do not expose lifecycle status, status history or internal administrator notes.
+
 ## Administrator setup and sessions
 
 | Method and path | Auth | Behavior |
@@ -53,7 +55,7 @@ All recovery endpoints have database-backed rate limits. Passwords are never ret
 | Method and path | Auth | Behavior |
 | --- | --- | --- |
 | `GET /api/admin/stats` | Admin | Returns `totalProducts`, `inStock`, and distinct `totalPhotos`. |
-| `GET /api/admin/inquiries?limit=100` | Admin | Returns newest inquiries first. Limit defaults to 100 and is clamped to 1–200. |
+| `GET /api/admin/inquiries?page=1&pageSize=100&status=new&search=` | Admin | Returns a compatibility-preserved inquiry array, newest first, with pagination/filter/search support. Existing `limit` remains accepted. |
 | `GET /api/admin/products` | Admin | Returns products; supports the same bounded `category` and `q` query values as public catalogue. |
 | `POST /api/admin/products` | Admin + trusted origin | Creates a product from name, category ID, description, specifications, and availability. Image URLs supplied in the request are ignored; images use the upload route. Returns `201`. |
 | `PATCH /api/admin/products/:id` | Admin + trusted origin | Updates only name, category ID, description, specifications, or availability. Empty/unknown fields are rejected. Returns `404` if absent. |
@@ -70,6 +72,214 @@ All recovery endpoints have database-backed rate limits. Passwords are never ret
 | `DELETE /api/admin/categories/:id` | Admin + trusted origin | Deletes an unused category. Returns `409` with a product count when products reference the category. Returns `404` for unknown categories. |
 
 Product validation limits names to 120 characters, category IDs to 80, descriptions to 10,000, specifications to 50 entries (labels up to 120 and values up to 500 characters), and image references to 100 entries of at most 2,048 characters. Availability is one of `in_stock`, `out_of_stock`, or `pending`.
+
+## Enquiry lifecycle management
+
+Enquiries use these lifecycle statuses:
+
+- `new`
+- `in_progress`
+- `resolved`
+- `closed`
+
+Existing enquiries are backfilled to `new`. Public submission also creates enquiries with status `new`. Status changes are append-only. Internal notes are private administrator information and are never mounted through public routes.
+
+### `GET /api/admin/inquiries`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Query parameters:**
+  - `page`: integer, 1–10000; default `1`.
+  - `pageSize` or legacy `limit`: integer, 1–200; default `100`.
+  - `status`: optional `new`, `in_progress`, `resolved`, or `closed`.
+  - `search`: optional name/email/subject search; maximum 100 characters.
+- **Sorting:** newest `createdAt` first.
+- **Success:** `200 OK` with an array for backward compatibility.
+
+```json
+[
+  {
+    "id": "00000000-0000-4000-8000-000000000010",
+    "name": "Synthetic Visitor",
+    "email": "visitor@example.test",
+    "subject": "PA system inquiry",
+    "message": "Please provide availability and delivery information.",
+    "status": "new",
+    "createdAt": "2026-12-08T09:00:00.000Z",
+    "updatedAt": "2026-12-08T09:00:00.000Z"
+  }
+]
+```
+
+Pagination metadata is returned in `X-Total-Count`, `X-Page`, `X-Page-Size`, and `X-Total-Pages` response headers.
+
+- `400`: Invalid status, page or page size.
+- `401`: Missing or expired administrator session.
+- `503`: Database unavailable.
+
+### `GET /api/admin/inquiries/:id`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Path parameter:** `id`, a valid UUID.
+- **Success:** `200 OK`
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000010",
+  "name": "Synthetic Visitor",
+  "email": "visitor@example.test",
+  "subject": "PA system inquiry",
+  "message": "Please provide availability and delivery information.",
+  "status": "in_progress",
+  "createdAt": "2026-12-08T09:00:00.000Z",
+  "updatedAt": "2026-12-08T10:00:00.000Z"
+}
+```
+
+- `400`: Invalid enquiry UUID.
+- `401`: Missing or expired administrator session.
+- `404`: Enquiry not found.
+- `503`: Database unavailable.
+
+### `PATCH /api/admin/inquiries/:id/status`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Trusted origin:** Required.
+- **Mutation limiter:** `enquiryMutationLimiter`.
+- **Path parameter:** `id`, a valid UUID.
+- **Request body:**
+
+```json
+{
+  "status": "in_progress",
+  "reason": "Customer contacted for further clarification"
+}
+```
+
+Field constraints:
+
+- `status`: required and must be `new`, `in_progress`, `resolved`, or `closed`.
+- `reason`: optional string; maximum 2000 characters.
+
+The update and status-history insert execute in one transaction. Setting the same status does not create duplicate history and returns `unchanged:true`.
+
+Supported lifecycle progression:
+
+- `new` may move to `in_progress`, `resolved`, or `closed`.
+- `in_progress` may move to `resolved` or `closed`.
+- `resolved` may move to `in_progress` or `closed`.
+- `closed` may move to `in_progress` or `resolved`, but not back to `new`.
+
+- `200`: Returns previous/current status or an unchanged result.
+- `400`: Invalid UUID or body/status/reason.
+- `401`: Missing or expired administrator session.
+- `403`: Untrusted origin.
+- `404`: Enquiry not found.
+- `409`: Invalid status transition.
+- `429`: Mutation rate limit reached.
+- `503`: Transaction or database unavailable.
+
+The `UPDATE_INQUIRY_STATUS` audit entry records the administrator and previous/current status details.
+
+### `GET /api/admin/inquiries/:id/history`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Path parameter:** `id`, a valid UUID.
+- **Success:** `200 OK`
+
+```json
+[
+  {
+    "id": "00000000-0000-4000-8000-000000000020",
+    "previousStatus": "new",
+    "newStatus": "in_progress",
+    "adminId": "00000000-0000-4000-8000-000000000001",
+    "adminEmail": "owner@example.test",
+    "reason": "Customer contacted for further clarification",
+    "changedAt": "2026-12-08T10:00:00.000Z"
+  }
+]
+```
+
+History is chronological and append-only.
+
+- `400`: Invalid UUID.
+- `401`: Missing or expired administrator session.
+- `404`: Enquiry not found.
+- `503`: Database unavailable.
+
+### `POST /api/admin/inquiries/:id/notes`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Trusted origin:** Required.
+- **Mutation limiter:** `enquiryMutationLimiter`.
+- **Path parameter:** `id`, a valid UUID.
+- **Request body:**
+
+```json
+{
+  "note": "Customer requested additional product information."
+}
+```
+
+Field constraints:
+
+- `note`: string, 1–10000 characters, required.
+- Unknown fields are rejected.
+
+- `201`: Returns the created private note.
+- `400`: Invalid UUID or note.
+- `401`: Missing or expired administrator session.
+- `403`: Untrusted origin.
+- `404`: Enquiry not found.
+- `429`: Mutation rate limit reached.
+- `503`: Database unavailable.
+
+Example success response:
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000030",
+  "enquiryId": "00000000-0000-4000-8000-000000000010",
+  "adminId": "00000000-0000-4000-8000-000000000001",
+  "adminEmail": "owner@example.test",
+  "note": "Customer requested additional product information.",
+  "createdAt": "2026-12-08T10:30:00.000Z"
+}
+```
+
+The `ADD_INQUIRY_NOTE` audit entry records the administrator and enquiry ID.
+
+### `GET /api/admin/inquiries/:id/notes`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Path parameter:** `id`, a valid UUID.
+- **Success:** `200 OK` with chronological private notes.
+
+```json
+[
+  {
+    "id": "00000000-0000-4000-8000-000000000030",
+    "enquiryId": "00000000-0000-4000-8000-000000000010",
+    "adminId": "00000000-0000-4000-8000-000000000001",
+    "adminEmail": "owner@example.test",
+    "note": "Customer requested additional product information.",
+    "createdAt": "2026-12-08T10:30:00.000Z"
+  }
+]
+```
+
+- `400`: Invalid UUID.
+- `401`: Missing or expired administrator session.
+- `404`: Enquiry not found.
+- `503`: Database unavailable.
+
+Notes and history have no public endpoints and are not included in public inquiry submission responses.
 
 ## Services
 
