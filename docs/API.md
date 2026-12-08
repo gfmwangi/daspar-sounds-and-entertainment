@@ -64,6 +64,10 @@ All recovery endpoints have database-backed rate limits. Passwords are never ret
 | `GET /api/admin/image-cleanup` | Admin | Returns pending/uncertain cleanup state and whether Cloudinary is configured. |
 | `POST /api/admin/image-cleanup/retry` | Admin + trusted origin | Manually retries eligible cleanup work; pending state is retained on provider failure or uncertain “not found” outcomes. Rate-limited. |
 | `GET /api/admin/audit-logs` | Admin | Returns the newest audit events (repository default 200). |
+| `GET /api/admin/categories` | Admin | Returns all categories ordered by `sortOrder`, including stable category IDs and groups. |
+| `POST /api/admin/categories` | Admin + trusted origin | Creates a category from `{label, categoryGroup}`. Returns `201` with the category. Duplicate labels return `409`; database ID/sort conflicts return a generic `409`. |
+| `PATCH /api/admin/categories/:id` | Admin + trusted origin | Updates optional `{label,categoryGroup}` fields without changing the category ID. Existing product denormalized category labels/groups are synchronized. Returns `404` for unknown categories and `409` for duplicate labels. |
+| `DELETE /api/admin/categories/:id` | Admin + trusted origin | Deletes an unused category. Returns `409` with a product count when products reference the category. Returns `404` for unknown categories. |
 
 Product validation limits names to 120 characters, category IDs to 80, descriptions to 10,000, specifications to 50 entries (labels up to 120 and values up to 500 characters), and image references to 100 entries of at most 2,048 characters. Availability is one of `in_stock`, `out_of_stock`, or `pending`.
 

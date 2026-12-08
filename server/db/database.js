@@ -157,7 +157,8 @@ export class Database {
 
   async getCategories() {
     const result = await this.pool.query(
-      `SELECT id, label, category_group AS "group" FROM categories ORDER BY sort_order, id`,
+      `SELECT id, label, category_group AS "group", sort_order AS "sortOrder"
+       FROM categories ORDER BY sort_order, id`,
     );
     return result.rows;
   }
@@ -167,6 +168,108 @@ export class Database {
       `SELECT id, label, category_group AS "group" FROM categories WHERE id = $1`, [id],
     );
     return result.rows[0] || null;
+  }
+
+  async createCategory({ label, categoryGroup }) {
+    const cleanLabel = String(label).trim();
+    const cleanGroup = String(categoryGroup).trim();
+    const baseId = slugify(cleanLabel);
+    return this.transaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["daspar:category-create"]);
+
+      const duplicate = await client.query(
+        `SELECT id, label, category_group AS "group"
+         FROM categories WHERE LOWER(label)=LOWER($1) LIMIT 1`,
+        [cleanLabel],
+      );
+      if (duplicate.rowCount > 0) {
+        return { conflict: "duplicate_label", category: duplicate.rows[0] };
+      }
+
+      let categoryId = baseId;
+      for (let suffix = 1; suffix < 10_000; suffix += 1) {
+        const existing = await client.query("SELECT 1 FROM categories WHERE id=$1", [categoryId]);
+        if (!existing.rowCount) break;
+        categoryId = `${baseId}-${suffix}`;
+      }
+
+      const sortResult = await client.query(
+        "SELECT COALESCE(MAX(sort_order), -1) + 1 AS sort_order FROM categories",
+      );
+      const result = await client.query(
+        `INSERT INTO categories(id, label, category_group, sort_order)
+         VALUES($1, $2, $3, $4)
+         ON CONFLICT(id) DO NOTHING
+         RETURNING id, label, category_group AS "group", sort_order AS "sortOrder"`,
+        [categoryId, cleanLabel, cleanGroup, sortResult.rows[0].sort_order],
+      );
+      if (result.rowCount === 0) {
+        return { conflict: "duplicate_id" };
+      }
+      return { category: result.rows[0] };
+    });
+  }
+
+  async updateCategory(id, updates) {
+    return this.transaction(async (client) => {
+      const existing = await client.query(
+        `SELECT id, label, category_group AS "group", sort_order AS "sortOrder"
+         FROM categories WHERE id=$1 FOR UPDATE`,
+        [id],
+      );
+      if (existing.rowCount === 0) return { notFound: true };
+
+      const cleanLabel = updates.label === undefined ? existing.rows[0].label : String(updates.label).trim();
+      const cleanGroup = updates.categoryGroup === undefined
+        ? existing.rows[0].group
+        : String(updates.categoryGroup).trim();
+
+      const duplicate = await client.query(
+        `SELECT id FROM categories
+         WHERE LOWER(label)=LOWER($1) AND id<>$2 LIMIT 1`,
+        [cleanLabel, id],
+      );
+      if (duplicate.rowCount > 0) {
+        return { conflict: "duplicate_label" };
+      }
+
+      const result = await client.query(
+        `UPDATE categories
+         SET label=$2, category_group=$3
+         WHERE id=$1
+         RETURNING id, label, category_group AS "group", sort_order AS "sortOrder"`,
+        [id, cleanLabel, cleanGroup],
+      );
+      await client.query(
+        `UPDATE products
+         SET category_label=$2, product_group=$3
+         WHERE category_id=$1`,
+        [id, cleanLabel, cleanGroup],
+      );
+      return { category: result.rows[0] };
+    });
+  }
+
+  async deleteCategory(id) {
+    return this.transaction(async (client) => {
+      const existing = await client.query(
+        `SELECT id, label, category_group AS "group"
+         FROM categories WHERE id=$1 FOR UPDATE`,
+        [id],
+      );
+      if (existing.rowCount === 0) return { notFound: true };
+
+      const productCount = await client.query(
+        "SELECT COUNT(*)::int AS count FROM products WHERE category_id=$1",
+        [id],
+      );
+      if (productCount.rows[0].count > 0) {
+        return { conflict: "category_in_use", productCount: productCount.rows[0].count, category: existing.rows[0] };
+      }
+
+      await client.query("DELETE FROM categories WHERE id=$1", [id]);
+      return { deleted: true, category: existing.rows[0] };
+    });
   }
 
   async getProducts({ category, q } = {}) {
