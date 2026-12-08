@@ -281,6 +281,313 @@ The `ADD_INQUIRY_NOTE` audit entry records the administrator and enquiry ID.
 
 Notes and history have no public endpoints and are not included in public inquiry submission responses.
 
+## Order management
+
+All order endpoints require an authenticated administrator session. Mutating order endpoints require a trusted origin and are rate-limited. Order notes and status history are administrator-only.
+
+### Status lifecycle
+
+Valid statuses:
+
+- `draft`
+- `confirmed`
+- `preparing`
+- `ready`
+- `out_for_delivery`
+- `delivered`
+- `cancelled`
+
+Allowed ordinary transitions:
+
+| From | Allowed next statuses |
+|---|---|
+| `draft` | `confirmed`, `cancelled` |
+| `confirmed` | `preparing`, `cancelled` |
+| `preparing` | `ready` |
+| `ready` | `out_for_delivery`, `delivered` |
+| `out_for_delivery` | `delivered` |
+| `delivered` | None |
+| `cancelled` | None |
+
+The same status produces no history entry. Cancelled and delivered orders cannot be reopened through ordinary status updates.
+
+### `GET /api/admin/orders`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Query parameters:**
+  - `page`: integer, 1–10000; default `1`.
+  - `pageSize` or legacy `limit`: integer, 1–200; default `100`.
+  - `status`: optional order status.
+  - `search`: order number, customer name, email or phone; maximum 100 characters.
+  - `createdFrom`: optional ISO-8601 timestamp.
+  - `createdTo`: optional ISO-8601 timestamp.
+- **Sorting:** newest `createdAt` first.
+- **Success:** `200 OK` with an order array.
+
+Pagination metadata is returned in `X-Total-Count`, `X-Page`, `X-Page-Size`, and `X-Total-Pages`.
+
+Possible responses:
+
+- `400`: Invalid query parameters.
+- `401`: Administrator authentication required.
+- `503`: Database unavailable.
+
+### `GET /api/admin/orders/:id`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Path parameter:** `id`, UUID.
+- **Success:** `200 OK`
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000040",
+  "orderNumber": "DASPAR-20261208-ABC123",
+  "customerName": "Customer Name",
+  "customerEmail": "customer@example.com",
+  "customerPhone": "+254700000000",
+  "sourceInquiryId": null,
+  "status": "draft",
+  "currency": "KES",
+  "subtotalAmount": "30000.00",
+  "additionalCostAmount": "500.00",
+  "totalAmount": "30500.00",
+  "deliveryLocation": "Nairobi",
+  "deliveryAddress": "Customer delivery address",
+  "deliveryNotes": "",
+  "createdAt": "2026-12-08T11:00:00.000Z",
+  "updatedAt": "2026-12-08T11:00:00.000Z",
+  "sourceInquiry": null,
+  "items": [
+    {
+      "id": "00000000-0000-4000-8000-000000000060",
+      "productId": "existing-product-id",
+      "productName": "PA Speaker",
+      "categoryName": "Speakers & Sound Systems",
+      "description": "Historical product description",
+      "specifications": [{ "label": "Type", "value": "PA" }],
+      "quantity": 2,
+      "unitPrice": "15000.00",
+      "lineTotal": "30000.00",
+      "createdAt": "2026-12-08T11:00:00.000Z"
+    }
+  ]
+}
+```
+
+Possible responses:
+
+- `400`: Invalid order UUID.
+- `401`: Administrator authentication required.
+- `404`: Order not found.
+- `503`: Database unavailable.
+
+### `POST /api/admin/orders`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Trusted origin:** Required.
+- **Request body:**
+
+```json
+{
+  "customer": {
+    "name": "Customer Name",
+    "email": "customer@example.com",
+    "phone": "+254700000000"
+  },
+  "items": [
+    {
+      "productId": "00000000-0000-4000-8000-000000000030",
+      "quantity": 2,
+      "unitPrice": "15000"
+    }
+  ],
+  "delivery": {
+    "location": "Nairobi",
+    "address": "Customer delivery address",
+    "notes": ""
+  },
+  "additionalCostAmount": "500",
+  "currency": "KES"
+}
+```
+
+Validation:
+
+- Customer name: 1–120 characters.
+- Customer email: optional, valid email, maximum 254 characters.
+- Customer phone: 1–30 characters.
+- 1–100 order items.
+- Product IDs: valid UUIDs.
+- Quantity: integer 1–9999.
+- Unit price and additional cost: non-negative numeric strings or numbers with at most two decimal places.
+- Currency: three-letter uppercase code.
+- Delivery location: maximum 255 characters.
+- Delivery address: maximum 500 characters.
+- Delivery notes: maximum 5000 characters.
+
+The server loads product name/category/description/specifications at creation time and stores them as immutable snapshots. It calculates:
+
+```text
+subtotal = sum(quantity * unitPrice)
+total = subtotal + additionalCostAmount
+```
+
+All financial values are stored as `NUMERIC(12,2)`. Client-submitted subtotals and totals are ignored/rejected.
+
+- `201`: Returns the created order, including items.
+- `400`: Invalid customer, item, product, currency or monetary information.
+- `401`: Administrator authentication required.
+- `403`: Untrusted origin.
+- `409`: Order reference conflict.
+- `429`: Mutation rate limit reached.
+- `503`: Transaction or database unavailable.
+
+### `PATCH /api/admin/orders/:id`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Trusted origin:** Required.
+- **Path parameter:** `id`, UUID.
+- **Supported fields:**
+
+```json
+{
+  "customer": {
+    "name": "Updated Customer",
+    "email": "updated@example.com",
+    "phone": "+254700000001"
+  },
+  "delivery": {
+    "location": "Kiambu",
+    "address": "Updated address",
+    "notes": "Call before delivery"
+  },
+  "additionalCostAmount": "750",
+  "currency": "KES"
+}
+```
+
+Flat fields `customerName`, `customerEmail`, `customerPhone`, `deliveryLocation`, `deliveryAddress`, `deliveryNotes`, `currency`, and `additionalCostAmount` are also accepted when submitted in a flat shape.
+
+Product snapshots and order items cannot be changed by this endpoint. Status changes require `PATCH /api/admin/orders/:id/status`.
+
+- `200`: Returns the updated order.
+- `400`: Invalid fields or values.
+- `401`: Administrator authentication required.
+- `403`: Untrusted origin.
+- `404`: Order not found.
+- `429`: Mutation rate limit reached.
+- `503`: Database unavailable.
+
+### `POST /api/admin/enquiries/:id/convert-to-order`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Trusted origin:** Required.
+- **Path parameter:** `id`, valid enquiry UUID.
+- **Request body:** Uses the same customer, items, delivery, additional cost, and currency structure as manual order creation.
+
+The operation:
+
+1. Verifies that the enquiry exists.
+2. Rejects duplicate conversion by another order referencing the enquiry.
+3. Captures product snapshots and calculates financial totals.
+4. Creates the order with `source_inquiry_id`.
+5. When appropriate, moves `new` or `in_progress` enquiries to `resolved` and records enquiry status history.
+6. Creates initial draft order history.
+7. Records the operation in the audit log.
+
+All database writes run transactionally.
+
+- `201`: Returns the created order.
+- `400`: Invalid input or unknown product.
+- `401`: Administrator authentication required.
+- `403`: Untrusted origin.
+- `404`: Enquiry not found.
+- `409`: Enquiry already converted.
+- `429`: Mutation rate limit reached.
+- `503`: Transaction or database unavailable.
+
+Conversion is explicit and is never performed by public enquiry submission.
+
+### `PATCH /api/admin/orders/:id/status`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Trusted origin:** Required.
+- **Request body:**
+
+```json
+{
+  "status": "confirmed",
+  "reason": "Customer confirmed the order."
+}
+```
+
+- `200`: Returns status change or an unchanged result.
+- `400`: Invalid status or reason.
+- `401`: Administrator authentication required.
+- `403`: Untrusted origin.
+- `404`: Order not found.
+- `409`: Invalid status transition.
+- `429`: Mutation rate limit reached.
+- `503`: Transaction or database unavailable.
+
+The status update and history insert execute transactionally. Duplicate status updates return `unchanged:true` and do not create history.
+
+### `GET /api/admin/orders/:id/history`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- Chronological append-only history.
+
+```json
+[
+  {
+    "id": "00000000-0000-4000-8000-000000000070",
+    "fromStatus": null,
+    "toStatus": "draft",
+    "adminId": "00000000-0000-4000-8000-000000000001",
+    "adminEmail": "owner@example.test",
+    "reason": "Order created",
+    "changedAt": "2026-12-08T11:00:00.000Z"
+  }
+]
+```
+
+### `POST /api/admin/orders/:id/notes`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Trusted origin:** Required.
+
+```json
+{
+  "note": "Customer prefers afternoon delivery."
+}
+```
+
+Notes are 1–10000 characters and are private.
+
+- `201`: Returns the created note.
+- `400`: Invalid order UUID or note.
+- `401`: Administrator authentication required.
+- `403`: Untrusted origin.
+- `404`: Order not found.
+- `429`: Mutation rate limit reached.
+- `503`: Database unavailable.
+
+### `GET /api/admin/orders/:id/notes`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- Returns chronological private notes.
+
+No public order, order-history or order-note endpoint is implemented.
+
 ## Services
 
 ### `GET /api/public/services`
