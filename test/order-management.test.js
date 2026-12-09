@@ -163,16 +163,16 @@ test("administrator order lifecycle supports creation, listing, status, history,
   };
   db.updateOrderStatus = async (id, status) => {
     if (id !== orderId) return { notFound: true };
-    if (currentOrder.status === status) return { notChanged: true, previousStatus: currentOrder.status, status };
+    if (currentOrder.status === status) return { notChanged: true, previousStatus: currentOrder.status, status, order: currentOrder };
     const previousStatus = currentOrder.status;
     const allowed = (
       previousStatus === "draft" && ["confirmed", "cancelled"].includes(status)
     ) || (
       previousStatus === "confirmed" && ["preparing", "cancelled"].includes(status)
     ) || (
-      previousStatus === "preparing" && status === "ready"
+      previousStatus === "preparing" && ["ready", "cancelled"].includes(status)
     ) || (
-      previousStatus === "ready" && ["out_for_delivery", "delivered"].includes(status)
+      previousStatus === "ready" && ["out_for_delivery", "delivered", "cancelled"].includes(status)
     ) || (
       previousStatus === "out_for_delivery" && status === "delivered"
     );
@@ -187,7 +187,7 @@ test("administrator order lifecycle supports creation, listing, status, history,
       reason: "Synthetic status change",
       changedAt: "2026-12-08T12:00:00.000Z",
     });
-    return { previousStatus, status };
+    return { previousStatus, status, order: currentOrder };
   };
   db.getOrderHistory = async () => history;
   db.addOrderNote = async (id, note, adminId) => {
@@ -296,7 +296,7 @@ test("administrator order lifecycle supports creation, listing, status, history,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ status: "delivered", reason: "Invalid" }),
     });
-    assert.equal(invalidTransition.status, 409);
+    assert.equal(invalidTransition.status, 400);
 
     const history = await api(`/api/admin/orders/${orderId}/history`);
     assert.equal(history.status, 200);

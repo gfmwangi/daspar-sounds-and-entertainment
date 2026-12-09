@@ -27,7 +27,7 @@ The catalogue seed comes from `client/src/data/products.js` and is recorded in `
 | `services` | Public service catalogue with stable IDs, unique slugs, positive sort order, active state, and timestamps. |
 | `enquiry_status_history` | Append-only lifecycle transitions for enquiries, including previous/new status, administrator, reason, and timestamp. |
 | `enquiry_notes` | Private append-only administrator notes linked to enquiries and administrators. |
-| `orders` | Administrator-created customer orders, financial totals, delivery details, optional enquiry source, and lifecycle status. |
+| `orders` | Administrator-created customer orders, financial totals, delivery details, optional enquiry source, lifecycle status, and a hashed expiring tracking token. |
 | `order_items` | Immutable product snapshots, quantities, agreed unit prices, and line totals for an order. |
 | `order_status_history` | Append-only order lifecycle transitions and administrator reasons. |
 | `order_notes` | Private append-only administrator notes linked to orders. |
@@ -94,6 +94,7 @@ The JSONB `products.images` array is the ordered public image URL list. `product
 | 008 | `008_services.sql` | Creates the services table and indexes, adds positive sort-order validation, and idempotently seeds seven initial DASPAR services. |
 | 009 | `009_enquiry_lifecycle.sql` | Extends `contact_inquiries` with lifecycle status and updated timestamps, creates append-only status-history and private-note tables, indexes, constraints, and append-only protections. |
 | 010 | `010_orders.sql` | Creates order, order-item, order-status-history, and private order-note tables with financial constraints, enquiry linkage, indexes, and append-only triggers. |
+| 011 | `011_order_tracking.sql` | Adds nullable tracking-token hash/expiry fields and a unique partial index, preserving existing orders without issued tokens. |
 
 Migration `007` deliberately preserves queue retry metadata. Migration tests require the local isolated database `daspar_test_isolated` at `127.0.0.1:5432` and verify migration history before running. Never run that test against another database.
 
@@ -105,6 +106,8 @@ Migration `010_orders.sql` creates:
 - `order_items`: immutable product and category snapshots, JSONB specifications snapshot, quantity, NUMERIC unit price, NUMERIC line total, and timestamps.
 - `order_status_history`: append-only previous/new status, responsible administrator, reason and timestamp.
 - `order_notes`: append-only private administrator notes.
+
+Migration `011_order_tracking.sql` adds `tracking_token_hash` and `tracking_token_expires_at` to `orders`. Only SHA-256 token hashes are stored; each token is unique, expires after 90 days, and rotation replaces the previously valid hash.
 
 Monetary columns use `NUMERIC(12,2)`. Order status, item quantity, financial values and enquiry linkage are constrained in PostgreSQL. Status history and order notes are protected from updates/deletes by database triggers.
 

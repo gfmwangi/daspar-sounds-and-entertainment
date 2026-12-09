@@ -22,7 +22,6 @@ import {
   validateOrderStatusUpdate,
   validateOrderNote,
   validateOrderListQuery,
-  isAllowedOrderTransition,
   parseMoney,
 } from "../services/orderService.js";
 
@@ -700,24 +699,32 @@ router.patch("/orders/:id/status", requireTrustedOrigin, requireAdmin, orderMuta
     const result = await orderService.updateStatus(req.params.id, req.body.status, String(req.body.reason || "").trim(), req.adminId);
     if (result.notFound) return res.status(404).json({ error: "Order not found." });
     if (result.invalidTransition) {
-      return res.status(409).json({ error: `Order status cannot change from ${result.previousStatus || result.fromStatus} to ${result.status || result.toStatus}.` });
+      return res.status(400).json({ error: `Order status cannot change from ${result.previousStatus || result.fromStatus} to ${result.status || result.toStatus}.` });
     }
+    if (result.missingReason) return res.status(400).json({ error: "A reason is required when cancelling an order." });
     if (result.notChanged) {
-      return res.json({ success: true, unchanged: true, id: req.params.id, status: result.status });
+      return res.json({ success: true, unchanged: true, id: req.params.id, status: result.status, order: result.order });
     }
     await writeAuditSafely({
       adminId: req.adminId,
       adminEmail: req.adminEmail,
       action: "UPDATE_ORDER_STATUS",
-      details: `Updated order ${req.params.id}: ${result.previousStatus} to ${result.status}`,
+      details: `Updated order ${req.params.id}: ${result.previousStatus} to ${result.status}${req.body.reason ? `; reason: ${String(req.body.reason).trim()}` : ""}`,
     });
-    return res.json({ success: true, unchanged: false, id: req.params.id, previousStatus: result.previousStatus, status: result.status });
+    return res.json({
+      success: true,
+      unchanged: false,
+      id: req.params.id,
+      previousStatus: result.previousStatus,
+      status: result.status,
+      order: result.order,
+    });
   } catch {
     return res.status(503).json({ error: "Order status could not be updated." });
   }
 });
 
-router.get("/orders/:id/history", requireAdmin, async (req, res) => {
+router.get(["/orders/:id/history", "/orders/:id/status-history"], requireAdmin, async (req, res) => {
   if (!validateUuid(req.params.id)) return res.status(400).json({ error: "Order ID is invalid." });
   try {
     const order = await orderService.getById(req.params.id);
@@ -725,6 +732,28 @@ router.get("/orders/:id/history", requireAdmin, async (req, res) => {
     return res.json(await orderService.getHistory(req.params.id));
   } catch {
     return res.status(503).json({ error: "Order status history is temporarily unavailable." });
+  }
+});
+
+router.post("/orders/:id/tracking-token", requireTrustedOrigin, requireAdmin, orderMutationLimiter, async (req, res) => {
+  if (!validateUuid(req.params.id)) return res.status(400).json({ error: "Order ID is invalid." });
+  if (req.body && (Array.isArray(req.body) || Object.keys(req.body).length > 0)) {
+    return res.status(400).json({ error: "This endpoint does not accept a request body." });
+  }
+  try {
+    const result = await orderService.issueTrackingToken(req.params.id);
+    if (result.notFound) return res.status(404).json({ error: "Order not found." });
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "ISSUE_ORDER_TRACKING_TOKEN",
+      details: `Issued or rotated tracking token for order ${req.params.id}; expires ${result.expiresAt}`,
+    });
+    res.setHeader("Cache-Control", "no-store, private");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    return res.status(201).json({ trackingToken: result.trackingToken, expiresAt: result.expiresAt });
+  } catch {
+    return res.status(503).json({ error: "Order tracking access could not be issued." });
   }
 });
 
