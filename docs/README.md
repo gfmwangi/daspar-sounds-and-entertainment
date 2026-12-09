@@ -5,9 +5,14 @@ This documentation describes the repository implementation. Hosting configuratio
 ## Start here
 
 - [Project overview and quick start](../README.md)
+- [Customer business information and requirements register](CUSTOMER_BUSINESS_INFORMATION.md)
 - [Local installation and development](LOCAL_SETUP.md)
 - [Contribution expectations](../CONTRIBUTING.md)
 - [Security policy](../SECURITY.md)
+
+## Customer and business reference
+
+- [Customer business information and requirements register](CUSTOMER_BUSINESS_INFORMATION.md): official identity, location, products, services, delivery, contacts, hours, policies, branding, and owner questions
 
 ## Technical reference
 
