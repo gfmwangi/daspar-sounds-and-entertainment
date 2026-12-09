@@ -1,6 +1,6 @@
-# DASPAR Sounds & Entertainment
+# Daspar Sounds and Entertainment
 
-Responsive customer website and administrator workspace for DASPAR Sounds & Entertainment, built with HTML5, CSS3, vanilla JavaScript, Vite, and Node.js/Express.
+Responsive customer website and administrator workspace for Daspar Sounds and Entertainment, built with HTML5, CSS3, vanilla JavaScript, Vite, and Node.js/Express.
 
 The customer experience presents DASPAR's electronics and public-address catalogue, services, delivery information, and contact options. The full-stack application adds a PostgreSQL-backed catalogue and owner-only administration tools.
 
