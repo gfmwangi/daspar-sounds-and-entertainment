@@ -40,6 +40,7 @@ Business email: `dasparent@outlook.com`. Phone: `+254 706 892 739` and `+254 745
 
 - [Documentation index](docs/README.md)
 - [Architecture](docs/ARCHITECTURE.md), [database and migrations](docs/DATABASE.md), and [API reference](docs/API.md)
+- [Customer business information and requirements register](docs/CUSTOMER_BUSINESS_INFORMATION.md)
 - [Local setup](docs/LOCAL_SETUP.md), [deployment](docs/DEPLOYMENT.md), and [administrator guide](docs/ADMIN_GUIDE.md)
 - [Backup and restoration procedures](docs/BACKUPS_AND_RESTORATION.md)
 - [Contributing](CONTRIBUTING.md), [security reporting](SECURITY.md), and [changelog](CHANGELOG.md)
