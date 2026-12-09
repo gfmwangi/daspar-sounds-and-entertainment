@@ -1,14 +1,8 @@
 import { db } from "../db/database.js";
+import crypto from "node:crypto";
+import { ORDER_STATUSES, isAllowedOrderTransition } from "../domain/orderStatus.js";
 
-export const ORDER_STATUSES = [
-  "draft",
-  "confirmed",
-  "preparing",
-  "ready",
-  "out_for_delivery",
-  "delivered",
-  "cancelled",
-];
+export { ORDER_STATUSES, isAllowedOrderTransition };
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const CURRENCY_PATTERN = /^[A-Z]{3}$/;
@@ -174,6 +168,9 @@ export function validateOrderStatusUpdate(input) {
   if (input.reason !== undefined && (typeof input.reason !== "string" || input.reason.length > 2000)) {
     return "Status change reason must be 2000 characters or fewer.";
   }
+  if (input.status === "cancelled" && (typeof input.reason !== "string" || !input.reason.trim())) {
+    return "A reason is required when cancelling an order.";
+  }
   return null;
 }
 
@@ -198,14 +195,18 @@ export function validateOrderListQuery(query = {}) {
   return null;
 }
 
-export function isAllowedOrderTransition(fromStatus, toStatus) {
-  if (fromStatus === toStatus) return true;
-  if (fromStatus === "draft") return ["confirmed", "cancelled"].includes(toStatus);
-  if (fromStatus === "confirmed") return ["preparing", "cancelled"].includes(toStatus);
-  if (fromStatus === "preparing") return ["ready"].includes(toStatus);
-  if (fromStatus === "ready") return ["out_for_delivery", "delivered"].includes(toStatus);
-  if (fromStatus === "out_for_delivery") return ["delivered"].includes(toStatus);
-  return false;
+async function issueOrderTrackingToken(id) {
+  const trackingToken = crypto.randomBytes(32).toString("base64url");
+  const tokenHash = crypto.createHash("sha256").update(trackingToken).digest("hex");
+  const expiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString();
+  const saved = await db.setOrderTrackingToken(id, tokenHash, expiresAt);
+  return saved ? { trackingToken, expiresAt } : { notFound: true };
+}
+
+async function getOrderTracking(trackingToken) {
+  if (typeof trackingToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(trackingToken)) return null;
+  const tokenHash = crypto.createHash("sha256").update(trackingToken).digest("hex");
+  return db.getOrderTrackingByTokenHash(tokenHash);
 }
 
 export const orderService = {
@@ -217,6 +218,8 @@ export const orderService = {
   update: (id, input) => db.updateOrder(id, input),
   updateStatus: (id, status, reason, adminId) => db.updateOrderStatus(id, status, reason, adminId),
   getHistory: (id) => db.getOrderHistory(id),
+  issueTrackingToken: issueOrderTrackingToken,
+  getTracking: getOrderTracking,
   addNote: (id, note, adminId) => db.addOrderNote(id, note, adminId),
   getNotes: (id) => db.getOrderNotes(id),
 };

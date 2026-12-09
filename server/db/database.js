@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { ORDER_STATUSES, isAllowedOrderTransition } from "../domain/orderStatus.js";
 import pg from "pg";
 import { config } from "../config.js";
 import { hashPassword, generateSalt, generateSessionToken, verifyPassword } from "../services/authService.js";
@@ -7,8 +8,6 @@ import { runMigrations } from "./migrate.js";
 
 const { Pool } = pg;
 const SEED_KEY = "catalog-source-2026-10";
-const ORDER_STATUSES = ["draft","confirmed","preparing","ready","out_for_delivery","delivered","cancelled"];
-
 const productColumns = `
   id, name, category_id AS "categoryId", category_label AS "categoryLabel",
   product_group AS "group", description, specifications, images, availability,
@@ -1475,8 +1474,8 @@ export class Database {
     return result.rows[0].count;
   }
 
-  async getOrderById(id) {
-    const orderResult = await this.pool.query(
+  async getOrderById(id, queryClient = this.pool) {
+    const orderResult = await queryClient.query(
       `SELECT o.id,o.order_number AS "orderNumber",o.customer_name AS "customerName",
               o.customer_email AS "customerEmail",o.customer_phone AS "customerPhone",
               o.source_inquiry_id AS "sourceInquiryId",o.status,o.currency,
@@ -1494,7 +1493,7 @@ export class Database {
       [id],
     );
     if (!orderResult.rows[0]) return null;
-    const items = await this.pool.query(
+    const items = await queryClient.query(
       `SELECT id,product_id_snapshot AS "productId",
               product_name_snapshot AS "productName",
               category_name_snapshot AS "categoryName",
@@ -1602,36 +1601,91 @@ export class Database {
   async updateOrderStatus(id, status, reason, adminId) {
     return this.transaction(async (client) => {
       const existing = await client.query(
-        "SELECT id,status FROM orders WHERE id=$1 FOR UPDATE",
+        "SELECT status FROM orders WHERE id=$1 FOR UPDATE",
         [id],
       );
       if (!existing.rowCount) return { notFound: true };
       const previousStatus = existing.rows[0].status;
-      if (previousStatus === status) return { notChanged: true, previousStatus, status };
-      const allowed = (
-        previousStatus === "draft" && ["confirmed", "cancelled"].includes(status)
-      ) || (
-        previousStatus === "confirmed" && ["preparing", "cancelled"].includes(status)
-      ) || (
-        previousStatus === "preparing" && status === "ready"
-      ) || (
-        previousStatus === "ready" && ["out_for_delivery", "delivered"].includes(status)
-      ) || (
-        previousStatus === "out_for_delivery" && status === "delivered"
-      );
-      if (!allowed) return { invalidTransition: true, previousStatus, status };
+      if (previousStatus === status) {
+        return {
+          notChanged: true,
+          previousStatus,
+          status,
+          order: await this.getOrderById(id, client),
+        };
+      }
+      if (!isAllowedOrderTransition(previousStatus, status)) {
+        return { invalidTransition: true, previousStatus, status };
+      }
+      if (status === "cancelled" && !String(reason || "").trim()) {
+        return { missingReason: true, previousStatus, status };
+      }
       await client.query(
-        "UPDATE orders SET status=$2,updated_at=NOW() WHERE id=$1",
+        "UPDATE orders SET status=$2,updated_at=clock_timestamp() WHERE id=$1",
         [id, status],
       );
       await client.query(
         `INSERT INTO order_status_history(
           id,order_id,from_status,to_status,changed_by_admin_id,reason,changed_at
-        ) VALUES($1,$2,$3,$4,$5,$6,NOW())`,
+        ) VALUES($1,$2,$3,$4,$5,$6,clock_timestamp())`,
         [crypto.randomUUID(), id, previousStatus, status, adminId, reason || ""],
       );
-      return { previousStatus, status };
+      return {
+        previousStatus,
+        status,
+        order: await this.getOrderById(id, client),
+      };
     });
+  }
+
+  async setOrderTrackingToken(id, tokenHash, expiresAt) {
+    return this.transaction(async (client) => {
+      const order = await client.query("SELECT id FROM orders WHERE id=$1 FOR UPDATE", [id]);
+      if (!order.rowCount) return false;
+      await client.query(
+        `UPDATE orders
+         SET tracking_token_hash=$2,tracking_token_expires_at=$3
+         WHERE id=$1`,
+        [id, tokenHash, expiresAt],
+      );
+      return true;
+    });
+  }
+
+  async getOrderTrackingByTokenHash(tokenHash) {
+    const orderResult = await this.pool.query(
+      `SELECT id,order_number AS "orderNumber",status,created_at AS "createdAt",
+              updated_at AS "updatedAt"
+       FROM orders
+       WHERE tracking_token_hash=$1 AND tracking_token_expires_at>NOW()`,
+      [tokenHash],
+    );
+    if (!orderResult.rowCount) return null;
+    const order = orderResult.rows[0];
+    const [items, history] = await Promise.all([
+      this.pool.query(
+        `SELECT product_name_snapshot AS "productName",
+                category_name_snapshot AS "categoryName",quantity
+         FROM order_items WHERE order_id=$1 ORDER BY created_at,id`,
+        [order.id],
+      ),
+      this.pool.query(
+        `SELECT from_status AS "fromStatus",to_status AS "toStatus",
+                changed_at AS "changedAt"
+         FROM order_status_history
+         WHERE order_id=$1
+         ORDER BY changed_at ASC,id ASC`,
+        [order.id],
+      ),
+    ]);
+    return {
+      orderNumber: order.orderNumber,
+      status: order.status,
+      createdAt: mapDate(order.createdAt),
+      updatedAt: mapDate(order.updatedAt),
+      items: items.rows,
+      statusHistory: history.rows.map((row) => ({ ...row, changedAt: mapDate(row.changedAt) })),
+    };
   }
 
   async getOrderHistory(id) {

@@ -283,7 +283,7 @@ Notes and history have no public endpoints and are not included in public inquir
 
 ## Order management
 
-All order endpoints require an authenticated administrator session. Mutating order endpoints require a trusted origin and are rate-limited. Order notes and status history are administrator-only.
+Order administration endpoints require an authenticated administrator session. Mutating administrator endpoints require a trusted origin and are rate-limited. The customer tracking endpoint is public but requires an unguessable tracking token. Order notes remain administrator-only.
 
 ### Status lifecycle
 
@@ -303,13 +303,13 @@ Allowed ordinary transitions:
 |---|---|
 | `draft` | `confirmed`, `cancelled` |
 | `confirmed` | `preparing`, `cancelled` |
-| `preparing` | `ready` |
-| `ready` | `out_for_delivery`, `delivered` |
+| `preparing` | `ready`, `cancelled` |
+| `ready` | `out_for_delivery`, `delivered`, `cancelled` |
 | `out_for_delivery` | `delivered` |
 | `delivered` | None |
 | `cancelled` | None |
 
-The same status produces no history entry. Cancelled and delivered orders cannot be reopened through ordinary status updates.
+The same status produces no history entry. Cancellation requires a non-empty reason. Cancelled and delivered orders are terminal and cannot be reopened through ordinary status updates. Updates lock the order row and write the status plus append-only history in one transaction, so concurrent requests serialize against the latest state.
 
 ### `GET /api/admin/orders`
 
@@ -518,31 +518,81 @@ Conversion is explicit and is never performed by public enquiry submission.
 - **Access:** Administrator.
 - **Authentication:** `daspar_session` cookie.
 - **Trusted origin:** Required.
+- **Path parameter:** `id`, order UUID.
 - **Request body:**
 
 ```json
 {
-  "status": "confirmed",
-  "reason": "Customer confirmed the order."
+  "status": "preparing",
+  "reason": "Production has started."
 }
 ```
 
-- `200`: Returns status change or an unchanged result.
-- `400`: Invalid status or reason.
+- `status` must be a valid lifecycle status and the transition must be allowed by the table above. `reason` is optional and limited to 2,000 characters, but required and non-empty for `cancelled`.
+- `200` response:
+
+```json
+{
+  "success": true,
+  "unchanged": false,
+  "id": "00000000-0000-4000-8000-000000000040",
+  "previousStatus": "confirmed",
+  "status": "preparing",
+  "order": {
+    "id": "00000000-0000-4000-8000-000000000040",
+    "orderNumber": "DASPAR-20261208-ABC123",
+    "customerName": "Customer Name",
+    "customerEmail": "customer@example.com",
+    "customerPhone": "+254700000000",
+    "sourceInquiryId": null,
+    "status": "preparing",
+    "currency": "KES",
+    "subtotalAmount": "30000.00",
+    "additionalCostAmount": "500.00",
+    "totalAmount": "30500.00",
+    "deliveryLocation": "Nairobi",
+    "deliveryAddress": "Customer delivery address",
+    "deliveryNotes": "",
+    "sourceInquiry": null,
+    "items": [
+      {
+        "id": "00000000-0000-4000-8000-000000000060",
+        "productId": "00000000-0000-4000-8000-000000000030",
+        "productName": "Portable PA system",
+        "categoryName": "Audio",
+        "description": "Portable sound system",
+        "specifications": [],
+        "quantity": 2,
+        "unitPrice": "15000.00",
+        "lineTotal": "30000.00",
+        "createdAt": "2026-12-08T11:00:00.000Z"
+      }
+    ],
+    "createdAt": "2026-12-08T11:00:00.000Z",
+    "updatedAt": "2026-12-08T12:00:00.000Z"
+  }
+}
+```
+
+An identical status request returns `200` with `unchanged:true` and creates no history or audit event.
+
+- `400`: Invalid UUID, status, transition, reason, or missing cancellation reason.
 - `401`: Administrator authentication required.
 - `403`: Untrusted origin.
 - `404`: Order not found.
-- `409`: Invalid status transition.
 - `429`: Mutation rate limit reached.
 - `503`: Transaction or database unavailable.
 
-The status update and history insert execute transactionally. Duplicate status updates return `unchanged:true` and do not create history.
+The order and `order_status_history` are affected transactionally. Successful changes are also written to `audit_logs` with administrator identity, previous/new status, and supplied reason. The audit event is written after the order transaction using the existing best-effort audit mechanism.
 
-### `GET /api/admin/orders/:id/history`
+### `GET /api/admin/orders/:id/status-history`
 
 - **Access:** Administrator.
 - **Authentication:** `daspar_session` cookie.
-- Chronological append-only history.
+- **Path parameter:** `id`, order UUID.
+- Returns the complete append-only status history in chronological order, including administrator identity where available. No pagination is applied.
+
+The existing `GET /api/admin/orders/:id/history` URL remains available as a backward-compatible alias.
 
 ```json
 [
@@ -554,9 +604,90 @@ The status update and history insert execute transactionally. Duplicate status u
     "adminEmail": "owner@example.test",
     "reason": "Order created",
     "changedAt": "2026-12-08T11:00:00.000Z"
+  },
+  {
+    "id": "00000000-0000-4000-8000-000000000071",
+    "fromStatus": "draft",
+    "toStatus": "confirmed",
+    "adminId": "00000000-0000-4000-8000-000000000001",
+    "adminEmail": "owner@example.test",
+    "reason": "Customer confirmed",
+    "changedAt": "2026-12-08T11:30:00.000Z"
   }
 ]
 ```
+
+- `200`: Returns the history array (empty if no history rows exist).
+- `400`: Invalid order UUID.
+- `401`: Administrator authentication required.
+- `404`: Order not found.
+- `503`: Database unavailable.
+
+Reads `orders`, `order_status_history`, and administrator email from `admins`.
+
+### `POST /api/admin/orders/:id/tracking-token`
+
+- **Access:** Administrator.
+- **Authentication:** `daspar_session` cookie.
+- **Trusted origin:** Required.
+- **Path parameter:** `id`, order UUID.
+- **Request body:** None.
+- `201` returns a newly generated token once:
+
+```json
+{
+  "trackingToken": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "expiresAt": "2027-03-08T12:00:00.000Z"
+}
+```
+
+An administrator shares the token with the customer. Issuing another token rotates access and invalidates the previous token. Tokens expire 90 days after issuance. Only a SHA-256 hash and expiration timestamp are stored in `orders`; the token is not included in audit logs. The response is marked `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+
+- `201`: Token issued.
+- `400`: Invalid order UUID.
+- `401`: Administrator authentication required.
+- `403`: Untrusted origin.
+- `404`: Order not found.
+- `429`: Mutation rate limit reached.
+- `503`: Database unavailable.
+
+Affected entities: `orders` and `audit_logs`.
+
+### `GET /api/public/orders/track/:trackingToken`
+
+The public router also serves this as `GET /api/orders/track/:trackingToken`.
+
+- **Access:** Public; no administrator session required.
+- **Path parameter:** The opaque 43-character base64url token issued by the administrator endpoint.
+- Returns only the order reference, lifecycle status/timestamps, item names/categories/quantities, and status changes/timestamps:
+
+```json
+{
+  "orderNumber": "DASPAR-20261208-ABC123",
+  "status": "preparing",
+  "createdAt": "2026-12-08T11:00:00.000Z",
+  "updatedAt": "2026-12-08T12:00:00.000Z",
+  "items": [
+    { "productName": "Synthetic speaker", "categoryName": "Audio", "quantity": 2 }
+  ],
+  "statusHistory": [
+    {
+      "fromStatus": "confirmed",
+      "toStatus": "preparing",
+      "changedAt": "2026-12-08T12:00:00.000Z"
+    }
+  ]
+}
+```
+
+Customer contact details, delivery address/notes, internal administrator notes, status-change reasons, administrator identities, and financial data are not returned. Requests are rate-limited to 30 per source IP per 15 minutes, and responses are not cacheable.
+
+- `200`: Tracking information found.
+- `404`: Token is malformed, unknown, rotated, or expired; the response does not distinguish these cases.
+- `429`: Public tracking rate limit reached.
+- `503`: Database or request-protection service unavailable.
+
+Reads `orders`, `order_items`, and `order_status_history`; rate-limit events are recorded in `rate_limit_events`.
 
 ### `POST /api/admin/orders/:id/notes`
 
@@ -586,7 +717,7 @@ Notes are 1–10000 characters and are private.
 - **Authentication:** `daspar_session` cookie.
 - Returns chronological private notes.
 
-No public order, order-history or order-note endpoint is implemented.
+The only public order endpoint is token-protected tracking described above. There is no public order-detail or internal-note endpoint; full status history and notes remain administrator-only.
 
 ## Services
 

@@ -1,9 +1,10 @@
 import express from "express";
 import { db } from "../db/database.js";
-import { contactLimiter } from "../middleware/rateLimiter.js";
+import { contactLimiter, orderTrackingLimiter } from "../middleware/rateLimiter.js";
 import { requireTrustedOrigin } from "../security/session.js";
 import { sendContactInquiryEmail } from "../services/contactEmail.js";
 import { serviceService, validateServiceId } from "../services/serviceService.js";
+import { orderService } from "../services/orderService.js";
 
 const router = express.Router();
 
@@ -51,6 +52,17 @@ router.get("/services/:id", async (req, res) => {
     return service ? res.json(service) : res.status(404).json({ error: "Service not found." });
   } catch {
     return res.status(503).json({ error: "Service details are temporarily unavailable." });
+  }
+});
+
+router.get("/orders/track/:trackingToken", orderTrackingLimiter, async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, private");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  try {
+    const order = await orderService.getTracking(req.params.trackingToken);
+    return order ? res.json(order) : res.status(404).json({ error: "Tracking information was not found or has expired." });
+  } catch {
+    return res.status(503).json({ error: "Order tracking is temporarily unavailable." });
   }
 });
 
