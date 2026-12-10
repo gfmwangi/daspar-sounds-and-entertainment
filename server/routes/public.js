@@ -2,7 +2,6 @@ import express from "express";
 import { db } from "../db/database.js";
 import { contactLimiter, orderTrackingLimiter } from "../middleware/rateLimiter.js";
 import { requireTrustedOrigin } from "../security/session.js";
-import { sendContactInquiryEmail } from "../services/contactEmail.js";
 import { serviceService, validateServiceId } from "../services/serviceService.js";
 import { orderService } from "../services/orderService.js";
 
@@ -86,16 +85,7 @@ router.post("/contact-inquiries", requireTrustedOrigin, validateContactInquiry, 
   const clean = req.contactInquiry;
   try {
     await db.addContactInquiry(clean);
-    const emailResult = await sendContactInquiryEmail(clean);
-    if (!emailResult.accepted) {
-      if (emailResult.reason === "configuration") {
-        console.error("[Contact] Resend is not configured for inquiry notifications.", { missing: emailResult.missingConfiguration });
-      } else {
-        console.error("[Contact] Resend did not accept an inquiry notification.", { reason: emailResult.reason, ...emailResult.details });
-      }
-      return res.status(503).json({ error: "Sorry, we couldn't send your inquiry. Please try again or contact DASPAR by phone or WhatsApp." });
-    }
-    return res.status(201).json({ success: true, message: "Thank you. DASPAR's email service accepted your inquiry for sending." });
+    return res.status(201).json({ success: true, message: "Thank you. Your inquiry was received and queued for notification." });
   } catch {
     return res.status(503).json({ error: "Your inquiry could not be saved. Please contact DASPAR by WhatsApp or phone instead." });
   }

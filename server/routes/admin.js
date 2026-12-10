@@ -2,17 +2,18 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import express from "express";
 import { v2 as cloudinary } from "cloudinary";
-import { Resend } from "resend";
 import { fileTypeFromFile } from "file-type";
 import { db } from "../db/database.js";
 import { config } from "../config.js";
 import { verifyPassword } from "../services/authService.js";
 import { requireAdmin, requireTrustedOrigin, COOKIE_NAME, sessionCookieOptions, clearSessionCookie } from "../security/session.js";
-import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter, categoryMutationLimiter, serviceMutationLimiter, enquiryMutationLimiter, orderMutationLimiter } from "../middleware/rateLimiter.js";
+import { loginLimiter, recoveryLimiter, setupLimiter, imageUploadLimiter, imageCleanupLimiter, categoryMutationLimiter, serviceMutationLimiter, enquiryMutationLimiter, orderMutationLimiter, notificationMutationLimiter } from "../middleware/rateLimiter.js";
 import { uploadProductImages } from "../middleware/upload.js";
 import { isSetupAuthorizationValid } from "../security/setupAuthorization.js";
 import { retryPendingCloudinaryDeletions } from "../services/cloudinaryCleanup.js";
 import { serviceService, validateServiceCreate, validateServiceUpdate, validateServiceId } from "../services/serviceService.js";
+import { sendEmail } from "../services/notificationEmail.js";
+import { renderNotificationEmail } from "../services/notificationTemplates.js";
 import { enquiryService, validateEnquiryId, validateEnquiryListQuery, validateStatusUpdate, validateEnquiryNote } from "../services/enquiryService.js";
 import {
   orderService,
@@ -24,6 +25,10 @@ import {
   validateOrderListQuery,
   parseMoney,
 } from "../services/orderService.js";
+import {
+  notificationService,
+  validateNotificationListQuery,
+} from "../services/notificationService.js";
 
 const router = express.Router();
 const allowedImageTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
@@ -217,14 +222,11 @@ router.post("/password-reset/request", requireTrustedOrigin, recoveryLimiter, as
     if (admin) {
       const resetUrl = new URL("/admin/reset-password.html", config.publicOrigin);
       resetUrl.searchParams.set("token", token);
-      const resend = new Resend(config.resendApiKey);
-      const { error } = await resend.emails.send({
-        from: config.emailFrom,
-        to: [admin.email],
-        subject: "Reset your DASPAR administrator password",
-        text: `A password reset was requested for the DASPAR administrator account. Use this one-time link within 30 minutes: ${resetUrl.toString()}\n\nIf you did not request this reset, ignore this message. Your password has not changed.`,
+      const email = await sendEmail({
+        recipient: admin.email,
+        ...renderNotificationEmail("admin_password_reset", { resetUrl: resetUrl.toString() }),
       });
-      if (error) {
+      if (!email.accepted) {
         await db.deletePasswordResetToken(token).catch(() => {});
         return res.status(503).json({ error: "The recovery email could not be sent. No password was changed; contact the business owner." });
       }
@@ -1098,6 +1100,71 @@ router.get("/audit-logs", requireAdmin, async (req, res) => {
     return res.json(await db.getAuditLogs());
   } catch {
     return res.status(503).json({ error: "Audit history is temporarily unavailable." });
+  }
+});
+
+router.get("/notifications/stats", requireAdmin, async (_req, res) => {
+  try {
+    return res.json(await notificationService.getStats());
+  } catch {
+    return res.status(503).json({ error: "Notification statistics are temporarily unavailable." });
+  }
+});
+
+router.get("/notifications", requireAdmin, async (req, res) => {
+  const validationError = validateNotificationListQuery(req.query);
+  if (validationError) return res.status(400).json({ error: validationError });
+  const page = Number(req.query.page ?? 1);
+  const limit = Number(req.query.pageSize ?? req.query.limit ?? 100);
+  const options = {
+    page,
+    limit,
+    status: req.query.status,
+    type: req.query.type,
+    recipient: req.query.recipient,
+    createdFrom: req.query.createdFrom,
+    createdTo: req.query.createdTo,
+  };
+  try {
+    const result = await notificationService.list(options);
+    res.setHeader("X-Total-Count", String(result.total));
+    res.setHeader("X-Page", String(page));
+    res.setHeader("X-Page-Size", String(limit));
+    res.setHeader("X-Total-Pages", String(Math.max(1, Math.ceil(result.total / limit))));
+    return res.json(result.notifications);
+  } catch {
+    return res.status(503).json({ error: "Notifications are temporarily unavailable." });
+  }
+});
+
+router.get("/notifications/:id", requireAdmin, async (req, res) => {
+  if (!notificationService.validateId(req.params.id)) return res.status(400).json({ error: "Notification ID is invalid." });
+  try {
+    const notification = await notificationService.getById(req.params.id);
+    return notification ? res.json(notification) : res.status(404).json({ error: "Notification not found." });
+  } catch {
+    return res.status(503).json({ error: "Notification details are temporarily unavailable." });
+  }
+});
+
+router.post("/notifications/:id/retry", requireTrustedOrigin, requireAdmin, notificationMutationLimiter, async (req, res) => {
+  if (!notificationService.validateId(req.params.id)) return res.status(400).json({ error: "Notification ID is invalid." });
+  if (req.body && (Array.isArray(req.body) || Object.keys(req.body).length > 0)) {
+    return res.status(400).json({ error: "This endpoint does not accept a request body." });
+  }
+  try {
+    const result = await notificationService.retry(req.params.id);
+    if (result.notFound) return res.status(404).json({ error: "Notification not found." });
+    if (result.ineligible) return res.status(409).json({ error: "This notification cannot be retried." });
+    await writeAuditSafely({
+      adminId: req.adminId,
+      adminEmail: req.adminEmail,
+      action: "RETRY_NOTIFICATION",
+      details: `Queued notification ${req.params.id} for manual retry ${result.manualRetryCount} of 3`,
+    });
+    return res.status(202).json({ success: true, queued: true });
+  } catch {
+    return res.status(503).json({ error: "The notification could not be queued for retry." });
   }
 });
 

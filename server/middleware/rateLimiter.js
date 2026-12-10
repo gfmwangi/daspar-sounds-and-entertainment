@@ -97,6 +97,11 @@ export const orderTrackingLimiter = databaseRateLimiter({
   message: "Too many order tracking requests. Please wait before trying again.",
 });
 
+export const notificationMutationLimiter = databaseRateLimiter({
+  buckets: [{ key: (req) => `notification-mutation-admin:${req.adminId || "unknown"}`, maxHits: 10, windowSeconds: 900 }],
+  message: "Too many notification retry requests. Please wait before trying again.",
+});
+
 export const recoveryLimiter = databaseRateLimiter({
   buckets: [
     { key: (req) => `recovery-ip:${req.ip || "unknown"}`, maxHits: 5, windowSeconds: 900 },

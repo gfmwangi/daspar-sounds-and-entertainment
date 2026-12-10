@@ -116,6 +116,15 @@ if (!Number.isInteger(sessionTtlHours) || sessionTtlHours < 1 || sessionTtlHours
   throw new Error("SESSION_TTL_HOURS must be an integer from 1 to 168.");
 }
 
+const notificationsEnabled = (process.env.NOTIFICATIONS_ENABLED || "true").toLowerCase();
+if (!["true", "false"].includes(notificationsEnabled)) {
+  throw new Error("NOTIFICATIONS_ENABLED must be true or false.");
+}
+const notificationPollIntervalMs = Number.parseInt(process.env.NOTIFICATION_POLL_INTERVAL_MS || "5000", 10);
+if (!Number.isInteger(notificationPollIntervalMs) || notificationPollIntervalMs < 1000 || notificationPollIntervalMs > 300000) {
+  throw new Error("NOTIFICATION_POLL_INTERVAL_MS must be an integer between 1000 and 300000.");
+}
+
 export const config = Object.freeze({
   projectRoot,
   nodeEnv,
@@ -131,6 +140,8 @@ export const config = Object.freeze({
   cookieSameSite,
   cookieSecure,
   sessionTtlHours,
+  notificationsEnabled: notificationsEnabled === "true",
+  notificationPollIntervalMs,
   loginWindowSeconds: Number.parseInt(process.env.LOGIN_WINDOW_SECONDS || "900", 10),
   loginMaxAttempts: Number.parseInt(process.env.LOGIN_MAX_ATTEMPTS || "5", 10),
   contactWindowSeconds: Number.parseInt(process.env.CONTACT_WINDOW_SECONDS || "900", 10),

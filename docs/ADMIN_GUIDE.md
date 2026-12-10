@@ -25,7 +25,7 @@ The dashboard reveals its content only after the backend validates the session a
 
 ### Customer inquiries
 
-The protected Inquiries view lists submitted name, email, subject, message, and timestamp and provides a reply-by-email link. Inquiry emails are only sent when Resend is configured and accepts the request. The inquiry row is stored before notification is attempted, so if the contact form reports an email/provider error, the owner should still check the dashboard before asking the customer to resubmit.
+The protected Inquiries view lists submitted name, email, subject, message, and timestamp and provides a reply-by-email link. New inquiry alerts and customer receipts are queued transactionally and delivered by the backend worker. A successful contact submission means the inquiry and notifications were queued, not that an email reached an inbox. Failed delivery can be inspected and retried through the protected notification API.
 
 ### Product image storage
 

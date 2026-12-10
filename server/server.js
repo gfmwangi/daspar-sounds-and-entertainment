@@ -4,6 +4,8 @@ import { createApp } from "./app.js";
 import { sanitizeStartupDiagnostic } from "./security/startupDiagnostics.js";
 import { runCloudinaryCleanup } from "./routes/admin.js";
 import { createCleanupLifecycle } from "./services/cleanupLifecycle.js";
+import { createNotificationWorker } from "./services/notificationWorker.js";
+import { sendEmail } from "./services/notificationEmail.js";
 
 async function startServer() {
   await db.init();
@@ -22,11 +24,26 @@ async function startServer() {
   console.log("[Admin] No default account is created. The owner must complete the single-use first-owner setup flow.");
 
   const cleanupLifecycle = createCleanupLifecycle(runCloudinaryCleanup);
+  const notificationWorker = createNotificationWorker({
+    repository: db,
+    deliver: sendEmail,
+    batchSize: 10,
+  });
+  const notificationLifecycle = createCleanupLifecycle(() => notificationWorker.processOnce());
   const cleanupTimer = setInterval(() => {
     cleanupLifecycle.run().catch(() => console.error("[image-cleanup] scheduled retry could not complete"));
   }, 5 * 60 * 1000);
   cleanupTimer.unref();
   cleanupLifecycle.run().catch(() => console.error("[image-cleanup] startup retry could not complete"));
+  const notificationTimer = config.notificationsEnabled
+    ? setInterval(() => {
+      notificationLifecycle.run().catch(() => console.error("[notifications] scheduled delivery could not complete"));
+    }, config.notificationPollIntervalMs)
+    : null;
+  notificationTimer?.unref();
+  if (config.notificationsEnabled) {
+    notificationLifecycle.run().catch(() => console.error("[notifications] startup delivery could not complete"));
+  }
 
   let shuttingDown = false;
   const shutdown = (signal) => {
@@ -34,12 +51,18 @@ async function startServer() {
     shuttingDown = true;
     console.log(`[Server] ${signal} received; closing gracefully.`);
     clearInterval(cleanupTimer);
+    if (notificationTimer) clearInterval(notificationTimer);
     cleanupLifecycle.stopScheduling();
+    notificationLifecycle.stopScheduling();
     server.close(async () => {
-      const cleanupFinished = await cleanupLifecycle.stopAndWait(8_000);
+      const [cleanupFinished, notificationsFinished] = await Promise.all([
+        cleanupLifecycle.stopAndWait(8_000),
+        notificationLifecycle.stopAndWait(8_000),
+      ]);
       if (!cleanupFinished) console.error("[image-cleanup] shutdown timed out; durable pending work will retry after restart");
+      if (!notificationsFinished) console.error("[notifications] shutdown timed out; claimed work will retry after its lease expires");
       await db.close().catch(() => {});
-      process.exit(cleanupFinished ? 0 : 1);
+      process.exit(cleanupFinished && notificationsFinished ? 0 : 1);
     });
     setTimeout(() => process.exit(1), 10_000).unref();
   };
