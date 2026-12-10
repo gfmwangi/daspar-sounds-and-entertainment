@@ -318,52 +318,41 @@ test("PostgreSQL-backed DASPAR API protects administrator data and reports conta
     assert.equal(invalidInquiry.status, 400, "invalid inquiries must be rejected before consuming the contact limit");
   }
 
-  const { Resend } = await import("resend");
-  const emailsPrototype = Object.getPrototypeOf(new Resend("re_test_placeholder").emails);
-  const originalEmailSend = emailsPrototype.send;
-  const capturedEmailPayloads = [];
-  emailsPrototype.send = async function sendSyntheticEmail(payload) {
-    capturedEmailPayloads.push(payload);
-    return { data: { id: `synthetic-provider-acceptance-${capturedEmailPayloads.length}` }, error: null };
-  };
-  try {
-    const sendInquiry = async (subject) => api("/api/contact-inquiries", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "Synthetic Visitor", email: "visitor@example.test", subject, message: "Synthetic test inquiry only; do not respond." }),
-    });
-    const emailConfigured = Boolean(config.resendApiKey && config.emailFrom && config.contactRecipientEmail);
-    const inquiryResponse = await sendInquiry("Disposable test");
-    assert.equal(inquiryResponse.status, emailConfigured ? 201 : 503);
-    const inquiryPayload = await inquiryResponse.json();
-    if (emailConfigured) {
-      assert.equal(inquiryPayload.success, true);
-      assert.match(inquiryPayload.message, /accepted.*for sending/i);
-      assert.equal(capturedEmailPayloads[0].to[0], "dasparent@outlook.com");
-      assert.equal(capturedEmailPayloads[0].replyTo, "visitor@example.test");
-      assert.match(capturedEmailPayloads[0].text, /Synthetic test inquiry only/);
-    } else {
-      assert.match(inquiryPayload.error, /couldn't send your inquiry/i);
-      assert.equal(capturedEmailPayloads.length, 0);
-    }
+  const sendInquiry = async (subject) => api("/api/contact-inquiries", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Synthetic Visitor", email: "visitor@example.test", subject, message: "Synthetic test inquiry only; do not respond." }),
+  });
+  const inquiryResponse = await sendInquiry("Disposable test");
+  assert.equal(inquiryResponse.status, 201);
+  const inquiryPayload = await inquiryResponse.json();
+  assert.equal(inquiryPayload.success, true);
+  assert.match(inquiryPayload.message, /received and queued/i);
+  const queuedInquiry = await db.pool.query(
+    `SELECT COUNT(*)::int AS count
+     FROM notification_outbox n
+     JOIN contact_inquiries i ON i.id=n.enquiry_id
+     WHERE i.email='visitor@example.test'
+       AND i.subject='Disposable test'
+       AND n.event_type IN ('enquiry_received_admin','enquiry_received_customer')
+       AND n.status='pending'`,
+  );
+  assert.equal(queuedInquiry.rows[0].count, 2, "business and customer emails must be queued transactionally without direct transport");
 
-    const maxContactHits = Math.max(config.contactMaxAttempts, 20);
-    for (let attempt = 2; attempt <= maxContactHits; attempt += 1) {
-      const response = await sendInquiry(`Synthetic rate test ${attempt}`);
-      assert.equal(response.status, emailConfigured ? 201 : 503);
-    }
-    const limited = await sendInquiry("Synthetic rate limit exceeded");
-    assert.equal(limited.status, 429);
-    assert.ok(Number(limited.headers.get("retry-after")) > 0);
-    const limitedPayload = await limited.json();
-    assert.match(limitedPayload.message, /Too many contact submissions/i);
-    assert.ok(limitedPayload.retryAfter <= config.contactWindowSeconds);
-
-    const privateInquiries = await api("/api/admin/inquiries", { headers: requestHeaders(origin, cookie) });
-    assert.ok((await privateInquiries.json()).some((item) => item.email === "visitor@example.test" && item.subject === "Disposable test"));
-  } finally {
-    emailsPrototype.send = originalEmailSend;
+  const maxContactHits = Math.max(config.contactMaxAttempts, 20);
+  for (let attempt = 2; attempt <= maxContactHits; attempt += 1) {
+    const response = await sendInquiry(`Synthetic rate test ${attempt}`);
+    assert.equal(response.status, 201);
   }
+  const limited = await sendInquiry("Synthetic rate limit exceeded");
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get("retry-after")) > 0);
+  const limitedPayload = await limited.json();
+  assert.match(limitedPayload.message, /Too many contact submissions/i);
+  assert.ok(limitedPayload.retryAfter <= config.contactWindowSeconds);
+
+  const privateInquiries = await api("/api/admin/inquiries", { headers: requestHeaders(origin, cookie) });
+  assert.ok((await privateInquiries.json()).some((item) => item.email === "visitor@example.test" && item.subject === "Disposable test"));
 
   const recovery = await api("/api/admin/password-reset/request", {
     method: "POST",

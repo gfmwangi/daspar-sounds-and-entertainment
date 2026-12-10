@@ -17,9 +17,9 @@ The public router is mounted at both `/api/public` and `/api`, so both route pre
 | `GET /api/public/products` and `GET /api/products` | Returns product array. Optional `category` and `q` query values are bounded to 80 and 100 characters. `category=all` does not filter by category. Database failure returns `503`. |
 | `GET /api/public/products/:id` and `GET /api/products/:id` | Returns one product or `404`. Database failure returns `503`. |
 | `GET /api/public/categories` and `GET /api/categories` | Returns categories ordered by sort order and ID, or `503` if unavailable. |
-| `POST /api/public/contact-inquiries` and `POST /api/contact-inquiries` | Requires trusted origin, validates name/email/subject/message, applies database-backed rate limiting, saves the inquiry, then requests Resend notification. See behavior note below. |
+| `POST /api/public/contact-inquiries` and `POST /api/contact-inquiries` | Requires trusted origin, validates name/email/subject/message, applies database-backed rate limiting, then transactionally saves the inquiry and queues notification events. |
 
-Contact JSON fields are `name`, `email`, `subject`, and `message`. Limits are name 1–120 characters, email up to 254 characters, subject 1–160 characters, and message 1–10,000 characters. Successful provider acceptance returns `201` with `success: true`; it confirms provider acceptance, not delivery to an inbox. The inquiry row is inserted before the email request, so a provider/configuration failure can return `503` even though the row has already been saved. A database insert failure returns `503` and reports that saving failed.
+Contact JSON fields are `name`, `email`, `subject`, and `message`. Limits are name 1–120 characters, email up to 254 characters, subject 1–160 characters, and message 1–10,000 characters. A `201` response confirms that the inquiry and its notification outbox records were committed; it does not confirm email-provider acceptance or inbox delivery. A database or outbox-write failure returns `503` and rolls back both records.
 
 Newly submitted enquiries receive lifecycle status `new`. Public inquiry responses do not expose lifecycle status, status history or internal administrator notes.
 
@@ -66,6 +66,10 @@ All recovery endpoints have database-backed rate limits. Passwords are never ret
 | `GET /api/admin/image-cleanup` | Admin | Returns pending/uncertain cleanup state and whether Cloudinary is configured. |
 | `POST /api/admin/image-cleanup/retry` | Admin + trusted origin | Manually retries eligible cleanup work; pending state is retained on provider failure or uncertain “not found” outcomes. Rate-limited. |
 | `GET /api/admin/audit-logs` | Admin | Returns the newest audit events (repository default 200). |
+| `GET /api/admin/notifications` | Admin | Returns paginated outbox records with optional status/type/recipient/date filters. Recipient addresses are masked; message content is not returned. |
+| `GET /api/admin/notifications/stats` | Admin | Returns notification counts by delivery state. |
+| `GET /api/admin/notifications/:id` | Admin | Returns delivery metadata for one notification; does not expose message payload or full recipient address. |
+| `POST /api/admin/notifications/:id/retry` | Admin + trusted origin | Queues an eligible failed notification for bounded manual retry; audited and rate-limited. |
 | `GET /api/admin/categories` | Admin | Returns all categories ordered by `sortOrder`, including stable category IDs and groups. |
 | `POST /api/admin/categories` | Admin + trusted origin | Creates a category from `{label, categoryGroup}`. Returns `201` with the category. Duplicate labels return `409`; database ID/sort conflicts return a generic `409`. |
 | `PATCH /api/admin/categories/:id` | Admin + trusted origin | Updates optional `{label,categoryGroup}` fields without changing the category ID. Existing product denormalized category labels/groups are synchronized. Returns `404` for unknown categories and `409` for duplicate labels. |
@@ -718,6 +722,97 @@ Notes are 1–10000 characters and are private.
 - Returns chronological private notes.
 
 The only public order endpoint is token-protected tracking described above. There is no public order-detail or internal-note endpoint; full status history and notes remain administrator-only.
+
+## Notifications and email delivery
+
+The application uses a PostgreSQL-backed outbox and the existing Resend integration. Enquiry/order mutations commit their outbox records in the same transaction as the business event. Email is sent asynchronously by the server worker; delivery failures do not roll back the enquiry or order.
+
+Supported events:
+
+| Event | Recipient |
+| --- | --- |
+| `enquiry_received_admin` | `CONTACT_RECIPIENT_EMAIL` |
+| `enquiry_received_customer` | Customer address from the enquiry |
+| `enquiry_status_changed` | Customer address, if present |
+| `order_created_admin` | `CONTACT_RECIPIENT_EMAIL` |
+| `order_created_customer` | Customer address, if present |
+| `order_status_changed` | Customer address, if present |
+
+New enquiry receipts are queued for both the business inbox and customer. Enquiry status changes send customer updates; private notes are not sent. Order creation queues a business alert and, when an email was provided, a customer confirmation. Each successful order status transition queues a customer update when an address exists. Converting an enquiry to an order queues the order-created messages and suppresses a duplicate enquiry-resolved message. Assignment and follow-up-response events are not supported by the current domain model. Password-reset emails remain immediate, use the shared Resend transport/templates, and are not stored in the notification outbox because they contain a one-time credential.
+
+Templates send both HTML (with escaped dynamic content) and plain text. Customer messages omit administrator notes, status reasons, contact details not needed by the customer, and tracking tokens. Admin notification APIs mask recipient addresses and omit template payloads. Outbox rows retain only event-specific snapshots and resource references; source contact/order data is read from existing tables when delivering.
+
+Delivery states are `pending`, `processing`, `sent`, and `failed`. The worker polls every 5 seconds by default, claims batches of 10 with PostgreSQL row locks and `SKIP LOCKED`, and reclaims abandoned processing leases after 5 minutes. Failures retry after 1 minute, 5 minutes, 30 minutes, then 2 hours; each automatic cycle is limited to five provider attempts. Administrators may request up to three manual retry cycles for a terminally failed record. A unique event key prevents duplicate queue rows. Delivery is at-least-once across a process crash after provider acceptance but before the sent state commits; Resend acceptance is not proof of inbox delivery.
+
+The worker requires `RESEND_API_KEY` and `EMAIL_FROM`; business alerts use `CONTACT_RECIPIENT_EMAIL`. `NOTIFICATIONS_ENABLED=false` pauses delivery while retaining queued events. `NOTIFICATION_POLL_INTERVAL_MS` configures the polling interval from 1,000 to 300,000 ms. No separate queue infrastructure or preference system is used.
+
+### `GET /api/admin/notifications`
+
+- **Authentication/permission:** Authenticated administrator (`daspar_session`); mutations are not involved.
+- **Purpose:** List delivery records without exposing message content.
+- **Query parameters:** `page` (1–10000, default 1), `pageSize`/`limit` (1–200, default 100), `status` (`pending|processing|sent|failed`), `type` (one of the six event names above), `recipient` (substring, at most 254 characters), and `createdFrom`/`createdTo` (ISO-8601 timestamps; from must not exceed to).
+- **Success:** `200` with a newest-first array and `X-Total-Count`, `X-Page`, `X-Page-Size`, and `X-Total-Pages` headers.
+
+```json
+[
+  {
+    "id": "00000000-0000-4000-8000-000000000022",
+    "eventType": "order_status_changed",
+    "status": "failed",
+    "recipient": "c***@example.test",
+    "attemptCount": 5,
+    "maxAttempts": 5,
+    "manualRetryCount": 0,
+    "lastErrorCode": "provider_error",
+    "createdAt": "2026-12-09T08:00:00.000Z"
+  }
+]
+```
+
+- `400`: Invalid or unsupported filter.
+- `401`: Missing or invalid administrator session.
+- `503`: Database unavailable.
+
+### `GET /api/admin/notifications/:id`
+
+- **Authentication/permission:** Authenticated administrator.
+- **Path parameter:** `id`, notification UUID.
+- **Purpose:** Inspect delivery state and sanitized error code; content and recipient address remain masked.
+- **Success:** `200` with the same metadata fields as a list record, including `providerMessageId` when available.
+- `400`: Invalid UUID.
+- `401`: Missing or invalid administrator session.
+- `404`: Notification not found.
+- `503`: Database unavailable.
+
+### `GET /api/admin/notifications/stats`
+
+- **Authentication/permission:** Authenticated administrator.
+- **Purpose:** Return outbox counts by status.
+- **Request parameters/body:** None.
+- **Success:** `200`
+
+```json
+{ "pending": 2, "processing": 1, "sent": 7, "failed": 3, "total": 13 }
+```
+
+- `401`: Missing or invalid administrator session.
+- `503`: Database unavailable.
+
+### `POST /api/admin/notifications/:id/retry`
+
+- **Authentication/permission:** Authenticated administrator and trusted origin.
+- **Purpose:** Requeue a terminally failed notification for bounded manual retry.
+- **Path parameter:** `id`, notification UUID.
+- **Request body:** None.
+- **Rate limit:** 10 retry operations per administrator per 15 minutes.
+- **Success:** `202 {"success":true,"queued":true}`. The retry operation is written to the existing audit log without recipient details.
+- `400`: Invalid UUID or unexpected request body.
+- `401`: Missing or invalid administrator session.
+- `403`: Untrusted origin.
+- `404`: Notification not found.
+- `409`: Notification is not failed or has reached the three-manual-retry limit.
+- `429`: Retry rate limit reached.
+- `503`: Database unavailable while queueing the retry. Existing audit-write failures are logged and do not undo a successful retry enqueue.
 
 ## Services
 

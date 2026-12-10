@@ -1,12 +1,6 @@
-import { Resend } from "resend";
 import { config } from "../config.js";
-
-function providerDetails(error) {
-  const details = { name: typeof error?.name === "string" ? error.name : "ResendError" };
-  if (Number.isInteger(error?.statusCode)) details.statusCode = error.statusCode;
-  if (typeof error?.code === "string" && /^[a-z0-9_-]{1,64}$/i.test(error.code)) details.code = error.code;
-  return details;
-}
+import { sendEmail } from "./notificationEmail.js";
+import { renderNotificationEmail } from "./notificationTemplates.js";
 
 export async function sendContactInquiryEmail(inquiry, options = {}) {
   const apiKey = options.apiKey ?? config.resendApiKey;
@@ -20,20 +14,17 @@ export async function sendContactInquiryEmail(inquiry, options = {}) {
     return { accepted: false, reason: "configuration", missingConfiguration };
   }
 
-  try {
-    const ResendClient = options.ResendClient || Resend;
-    const resend = new ResendClient(apiKey);
-    const { data, error } = await resend.emails.send({
-      from: sender,
-      to: [recipient],
-      replyTo: inquiry.email,
-      subject: `Website inquiry: ${inquiry.subject}`,
-      text: `Name: ${inquiry.name}\nEmail: ${inquiry.email}\nSubject: ${inquiry.subject}\n\n${inquiry.message}`,
-    });
-    if (error) return { accepted: false, reason: "provider", details: providerDetails(error) };
-    if (!data?.id) return { accepted: false, reason: "provider_no_acceptance" };
-    return { accepted: true };
-  } catch (error) {
-    return { accepted: false, reason: "provider_exception", details: providerDetails(error) };
-  }
+  const template = renderNotificationEmail("enquiry_received_admin", inquiry);
+  const result = await sendEmail({
+    recipient,
+    replyTo: inquiry.email,
+    ...template,
+  }, { apiKey, sender, ResendClient: options.ResendClient });
+  if (result.accepted) return { accepted: true };
+  if (result.errorCode === "provider_no_acceptance") return { accepted: false, reason: "provider_no_acceptance" };
+  return {
+    accepted: false,
+    reason: "provider",
+    details: result.details || { code: result.errorCode },
+  };
 }

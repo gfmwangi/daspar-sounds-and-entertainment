@@ -15,7 +15,7 @@ flowchart LR
   Pages -->|cross-origin configured API URL| API
   API --> DB
   API -->|optional product image upload and cleanup| Cloudinary
-  API -->|optional reset and inquiry email| Resend
+  API -->|transactional outbox worker| Resend
 ```
 
 ## Repository areas
@@ -37,7 +37,7 @@ flowchart LR
 3. Admin pages request the session and protected resources from the API. The dashboard remains hidden until server-side session verification and protected data loading both succeed. Authorization is enforced by middleware, not by hidden browser controls.
 4. PostgreSQL initialization pings the database, applies pending migrations, and seeds the initial catalogue once under a stable seed key. Later startup does not overwrite catalogue edits.
 5. Image bytes are validated in a private temporary directory and sent to Cloudinary only when configured. PostgreSQL records provider IDs and manages durable cleanup queues/reservations.
-6. Contact inquiries are inserted into PostgreSQL before the application asks Resend to accept a notification. A failed email-provider call can therefore return an error after the inquiry row has been stored.
+6. Enquiry and order lifecycle changes enqueue notification rows in the same PostgreSQL transaction as the business event. A bounded background worker claims rows with row locks and delivers them through the shared Resend transport; provider failures retry independently and do not roll back business data.
 
 ## Authentication and trust boundaries
 
@@ -50,7 +50,7 @@ flowchart LR
 
 ## Optional integrations
 
-Cloudinary is server-side storage for durable product images. Resend sends password-reset and contact notification email. Missing configuration leaves the relevant operation unavailable; it does not cause the application to claim an upload or email succeeded. Provider acceptance does not confirm final inbox delivery.
+Cloudinary is server-side storage for durable product images. Resend sends immediate one-time administrator password-reset emails and asynchronous enquiry/order notifications from the PostgreSQL outbox. Missing email configuration leaves notifications queued for bounded retries; it does not block saving an enquiry or order. Provider acceptance does not confirm final inbox delivery.
 
 ## Hosting distinction
 

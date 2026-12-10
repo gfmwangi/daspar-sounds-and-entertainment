@@ -137,6 +137,32 @@ export class Database {
     }
   }
 
+  async enqueueNotification(client, {
+    dedupeKey,
+    eventType,
+    recipientEmail,
+    enquiryId = null,
+    orderId = null,
+    eventData = {},
+  }) {
+    if (!recipientEmail) return;
+    await client.query(
+      `INSERT INTO notification_outbox(
+        id,dedupe_key,event_type,recipient_email,enquiry_id,order_id,event_data
+      ) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)
+      ON CONFLICT(dedupe_key) DO NOTHING`,
+      [
+        crypto.randomUUID(),
+        dedupeKey,
+        eventType,
+        String(recipientEmail).trim().toLowerCase(),
+        enquiryId,
+        orderId,
+        JSON.stringify(eventData),
+      ],
+    );
+  }
+
   async seedCatalog() {
     await this.transaction(async (client) => {
       await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["daspar:initial-catalog-seed"]);
@@ -1061,18 +1087,34 @@ export class Database {
   }
 
   async addContactInquiry({ name, email, subject, message }) {
-    const result = await this.pool.query(
-      `INSERT INTO contact_inquiries(id, name, email, subject, message, status, updated_at)
-       VALUES($1, $2, $3, $4, $5, 'new', NOW())
-       RETURNING id, name, email, subject, message, status,
-                 created_at AS "createdAt", updated_at AS "updatedAt"`,
-      [crypto.randomUUID(), name.trim(), email.trim().toLowerCase(), subject.trim(), message.trim()],
-    );
-    return {
-      ...result.rows[0],
-      createdAt: mapDate(result.rows[0].createdAt),
-      updatedAt: mapDate(result.rows[0].updatedAt),
-    };
+    return this.transaction(async (client) => {
+      const id = crypto.randomUUID();
+      const result = await client.query(
+        `INSERT INTO contact_inquiries(id, name, email, subject, message, status, updated_at)
+         VALUES($1, $2, $3, $4, $5, 'new', NOW())
+         RETURNING id, name, email, subject, message, status,
+                   created_at AS "createdAt", updated_at AS "updatedAt"`,
+        [id, name.trim(), email.trim().toLowerCase(), subject.trim(), message.trim()],
+      );
+      const inquiry = result.rows[0];
+      await this.enqueueNotification(client, {
+        dedupeKey: `enquiry:${id}:received:business`,
+        eventType: "enquiry_received_admin",
+        recipientEmail: config.contactRecipientEmail,
+        enquiryId: id,
+      });
+      await this.enqueueNotification(client, {
+        dedupeKey: `enquiry:${id}:received:customer`,
+        eventType: "enquiry_received_customer",
+        recipientEmail: inquiry.email,
+        enquiryId: id,
+      });
+      return {
+        ...inquiry,
+        createdAt: mapDate(inquiry.createdAt),
+        updatedAt: mapDate(inquiry.updatedAt),
+      };
+    });
   }
 
   async getContactInquiries({ limit = 100, page = 1, status, search } = {}) {
@@ -1151,7 +1193,7 @@ export class Database {
   async updateContactInquiryStatus(id, status, reason, adminId) {
     return this.transaction(async (client) => {
       const existing = await client.query(
-        `SELECT id, status FROM contact_inquiries WHERE id=$1 FOR UPDATE`,
+        `SELECT id,status,name,email,subject FROM contact_inquiries WHERE id=$1 FOR UPDATE`,
         [id],
       );
       if (existing.rowCount === 0) return { notFound: true };
@@ -1174,12 +1216,20 @@ export class Database {
         "UPDATE contact_inquiries SET status=$2, updated_at=NOW() WHERE id=$1",
         [id, status],
       );
+      const historyId = crypto.randomUUID();
       await client.query(
         `INSERT INTO enquiry_status_history
          (id, enquiry_id, previous_status, new_status, changed_by_admin_id, reason, changed_at)
          VALUES($1,$2,$3,$4,$5,$6,NOW())`,
-        [crypto.randomUUID(), id, previousStatus, status, adminId, reason || ""],
+        [historyId, id, previousStatus, status, adminId, reason || ""],
       );
+      await this.enqueueNotification(client, {
+        dedupeKey: `enquiry:${id}:status:${historyId}`,
+        eventType: "enquiry_status_changed",
+        recipientEmail: existing.rows[0].email,
+        enquiryId: id,
+        eventData: { status },
+      });
       return { previousStatus, status };
     });
   }
@@ -1354,6 +1404,21 @@ export class Database {
         ) VALUES($1,$2,NULL,'draft',$3,'Order created',NOW())`,
         [crypto.randomUUID(), order.id, adminId],
       );
+      const notificationData = { status: order.status };
+      await this.enqueueNotification(client, {
+        dedupeKey: `order:${order.id}:created:business`,
+        eventType: "order_created_admin",
+        recipientEmail: config.contactRecipientEmail,
+        orderId: order.id,
+        eventData: notificationData,
+      });
+      await this.enqueueNotification(client, {
+        dedupeKey: `order:${order.id}:created:customer`,
+        eventType: "order_created_customer",
+        recipientEmail: order.customerEmail,
+        orderId: order.id,
+        eventData: notificationData,
+      });
       return { order };
   }
 
@@ -1601,7 +1666,8 @@ export class Database {
   async updateOrderStatus(id, status, reason, adminId) {
     return this.transaction(async (client) => {
       const existing = await client.query(
-        "SELECT status FROM orders WHERE id=$1 FOR UPDATE",
+        `SELECT status,customer_email AS "customerEmail"
+         FROM orders WHERE id=$1 FOR UPDATE`,
         [id],
       );
       if (!existing.rowCount) return { notFound: true };
@@ -1624,12 +1690,20 @@ export class Database {
         "UPDATE orders SET status=$2,updated_at=clock_timestamp() WHERE id=$1",
         [id, status],
       );
+      const historyId = crypto.randomUUID();
       await client.query(
         `INSERT INTO order_status_history(
           id,order_id,from_status,to_status,changed_by_admin_id,reason,changed_at
         ) VALUES($1,$2,$3,$4,$5,$6,clock_timestamp())`,
-        [crypto.randomUUID(), id, previousStatus, status, adminId, reason || ""],
+        [historyId, id, previousStatus, status, adminId, reason || ""],
       );
+      await this.enqueueNotification(client, {
+        dedupeKey: `order:${id}:status:${historyId}`,
+        eventType: "order_status_changed",
+        recipientEmail: existing.rows[0].customerEmail,
+        orderId: id,
+        eventData: { status },
+      });
       return {
         previousStatus,
         status,
@@ -1726,6 +1800,238 @@ export class Database {
       [id],
     );
     return result.rows.map((row) => ({ ...row, createdAt: mapDate(row.createdAt) }));
+  }
+
+  async claimNotifications(limit = 10) {
+    const safeLimit = Math.max(1, Math.min(Number.parseInt(limit, 10) || 10, 50));
+    return this.transaction(async (client) => {
+      await client.query(
+        `UPDATE notification_outbox
+         SET status='failed',locked_at=NULL,last_error_code='worker_lease_expired',updated_at=NOW()
+         WHERE status='processing'
+           AND locked_at < NOW() - INTERVAL '5 minutes'
+           AND attempt_count >= max_attempts`,
+      );
+      const result = await client.query(
+        `WITH candidates AS (
+           SELECT id
+           FROM notification_outbox
+           WHERE attempt_count < max_attempts
+             AND (
+               (status='pending' AND next_attempt_at <= NOW())
+               OR (status='processing' AND locked_at < NOW() - INTERVAL '5 minutes')
+             )
+           ORDER BY next_attempt_at ASC,created_at ASC,id ASC
+           FOR UPDATE SKIP LOCKED
+           LIMIT $1
+         )
+         UPDATE notification_outbox n
+         SET status='processing',attempt_count=n.attempt_count+1,locked_at=NOW(),updated_at=NOW()
+         FROM candidates
+         WHERE n.id=candidates.id
+         RETURNING n.id,n.event_type AS "eventType",n.attempt_count AS "attemptCount",
+                   n.max_attempts AS "maxAttempts"`,
+        [safeLimit],
+      );
+      return result.rows;
+    });
+  }
+
+  async getNotificationForDelivery(id) {
+    const result = await this.pool.query(
+      `SELECT id,event_type AS "eventType",recipient_email AS recipient,
+              enquiry_id AS "enquiryId",order_id AS "orderId",event_data AS data
+       FROM notification_outbox
+       WHERE id=$1 AND status='processing'`,
+      [id],
+    );
+    if (!result.rowCount) return null;
+    const notification = result.rows[0];
+    if (notification.enquiryId) {
+      const enquiry = await this.pool.query(
+        `SELECT name,email,subject,message
+         FROM contact_inquiries WHERE id=$1`,
+        [notification.enquiryId],
+      );
+      if (!enquiry.rowCount) return null;
+      const source = enquiry.rows[0];
+      return {
+        ...notification,
+        replyTo: notification.eventType === "enquiry_received_admin" ? source.email : undefined,
+        data: {
+          ...notification.data,
+          name: source.name,
+          email: source.email,
+          subject: source.subject,
+          message: source.message,
+        },
+      };
+    }
+
+    const order = await this.pool.query(
+      `SELECT order_number AS "orderNumber",customer_name AS "customerName",
+              status,currency,total_amount AS "totalAmount"
+       FROM orders WHERE id=$1`,
+      [notification.orderId],
+    );
+    if (!order.rowCount) return null;
+    const orderData = order.rows[0];
+    let items = [];
+    if (notification.eventType === "order_created_admin" || notification.eventType === "order_created_customer") {
+      const itemResult = await this.pool.query(
+        `SELECT product_name_snapshot AS "productName",quantity
+         FROM order_items WHERE order_id=$1 ORDER BY created_at,id`,
+        [notification.orderId],
+      );
+      items = itemResult.rows;
+    }
+    return {
+      ...notification,
+      data: { ...orderData, ...notification.data, items },
+    };
+  }
+
+  async markNotificationSent(id, providerMessageId) {
+    const result = await this.pool.query(
+      `UPDATE notification_outbox
+       SET status='sent',sent_at=NOW(),locked_at=NULL,last_error_code=NULL,
+           provider_message_id=$2,updated_at=NOW()
+       WHERE id=$1 AND status='processing'`,
+      [id, providerMessageId ? String(providerMessageId).slice(0, 200) : null],
+    );
+    return result.rowCount > 0;
+  }
+
+  async markNotificationFailed(id, errorCode) {
+    const safeErrorCode = typeof errorCode === "string" && /^[a-z0-9_-]{1,64}$/i.test(errorCode)
+      ? errorCode.toLowerCase()
+      : "notification_processing_error";
+    const result = await this.pool.query(
+      `UPDATE notification_outbox
+       SET status=CASE WHEN attempt_count >= max_attempts THEN 'failed' ELSE 'pending' END,
+           next_attempt_at=CASE
+             WHEN attempt_count >= max_attempts THEN next_attempt_at
+             WHEN attempt_count=1 THEN NOW()+INTERVAL '1 minute'
+             WHEN attempt_count=2 THEN NOW()+INTERVAL '5 minutes'
+             WHEN attempt_count=3 THEN NOW()+INTERVAL '30 minutes'
+             ELSE NOW()+INTERVAL '2 hours'
+           END,
+           locked_at=NULL,last_error_code=$2,updated_at=NOW()
+       WHERE id=$1 AND status='processing'`,
+      [id, safeErrorCode],
+    );
+    return result.rowCount > 0;
+  }
+
+  async getNotifications({ page = 1, limit = 100, status, type, recipient, createdFrom, createdTo } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number.parseInt(limit, 10) || 100, 200));
+    const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
+    const where = [];
+    const values = [];
+    if (["pending", "processing", "sent", "failed"].includes(status)) {
+      values.push(status);
+      where.push(`status=$${values.length}`);
+    }
+    if (typeof type === "string" && /^[a-z_]{1,64}$/.test(type)) {
+      values.push(type);
+      where.push(`event_type=$${values.length}`);
+    }
+    if (typeof recipient === "string" && recipient.trim()) {
+      const term = recipient.trim().slice(0, 254).replace(/[\\%_]/g, "\\$&");
+      values.push(term);
+      where.push(`recipient_email ILIKE '%' || $${values.length} || '%' ESCAPE E'\\\\'`);
+    }
+    if (createdFrom) {
+      values.push(createdFrom);
+      where.push(`created_at >= $${values.length}::timestamptz`);
+    }
+    if (createdTo) {
+      values.push(createdTo);
+      where.push(`created_at <= $${values.length}::timestamptz`);
+    }
+    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const countResult = await this.pool.query(
+      `SELECT COUNT(*)::int AS count FROM notification_outbox ${clause}`,
+      values,
+    );
+    const listValues = [...values, safeLimit, (safePage - 1) * safeLimit];
+    const rows = await this.pool.query(
+      `SELECT id,event_type AS "eventType",status,recipient_email AS recipient,
+              attempt_count AS "attemptCount",max_attempts AS "maxAttempts",
+              manual_retry_count AS "manualRetryCount",next_attempt_at AS "nextAttemptAt",
+              sent_at AS "sentAt",last_error_code AS "lastErrorCode",
+              created_at AS "createdAt",updated_at AS "updatedAt"
+       FROM notification_outbox ${clause}
+       ORDER BY created_at DESC,id DESC
+       LIMIT $${listValues.length - 1} OFFSET $${listValues.length}`,
+      listValues,
+    );
+    return {
+      notifications: rows.rows.map((row) => ({
+        ...row,
+        nextAttemptAt: mapDate(row.nextAttemptAt),
+        sentAt: mapDate(row.sentAt),
+        createdAt: mapDate(row.createdAt),
+        updatedAt: mapDate(row.updatedAt),
+      })),
+      total: countResult.rows[0].count,
+    };
+  }
+
+  async getNotificationById(id) {
+    const result = await this.pool.query(
+      `SELECT id,event_type AS "eventType",status,recipient_email AS recipient,
+              attempt_count AS "attemptCount",max_attempts AS "maxAttempts",
+              manual_retry_count AS "manualRetryCount",next_attempt_at AS "nextAttemptAt",
+              sent_at AS "sentAt",last_error_code AS "lastErrorCode",
+              provider_message_id AS "providerMessageId",created_at AS "createdAt",
+              updated_at AS "updatedAt"
+       FROM notification_outbox WHERE id=$1`,
+      [id],
+    );
+    const row = result.rows[0];
+    return row ? {
+      ...row,
+      nextAttemptAt: mapDate(row.nextAttemptAt),
+      sentAt: mapDate(row.sentAt),
+      createdAt: mapDate(row.createdAt),
+      updatedAt: mapDate(row.updatedAt),
+    } : null;
+  }
+
+  async getNotificationStats() {
+    const result = await this.pool.query(
+      `SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE status='pending')::int AS pending,
+              COUNT(*) FILTER (WHERE status='processing')::int AS processing,
+              COUNT(*) FILTER (WHERE status='sent')::int AS sent,
+              COUNT(*) FILTER (WHERE status='failed')::int AS failed
+       FROM notification_outbox`,
+    );
+    return result.rows[0];
+  }
+
+  async retryNotification(id) {
+    return this.transaction(async (client) => {
+      const result = await client.query(
+        `SELECT status,manual_retry_count AS "manualRetryCount"
+         FROM notification_outbox WHERE id=$1 FOR UPDATE`,
+        [id],
+      );
+      if (!result.rowCount) return { notFound: true };
+      const notification = result.rows[0];
+      if (notification.status !== "failed" || notification.manualRetryCount >= 3) {
+        return { ineligible: true, status: notification.status, manualRetryCount: notification.manualRetryCount };
+      }
+      await client.query(
+        `UPDATE notification_outbox
+         SET status='pending',attempt_count=0,manual_retry_count=manual_retry_count+1,
+             next_attempt_at=NOW(),locked_at=NULL,last_error_code=NULL,updated_at=NOW()
+         WHERE id=$1`,
+        [id],
+      );
+      return { retryQueued: true, manualRetryCount: notification.manualRetryCount + 1 };
+    });
   }
 
   async logAudit({ adminId = null, adminEmail, action, productId = null, details = "" }) {

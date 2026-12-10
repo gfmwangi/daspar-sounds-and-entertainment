@@ -31,6 +31,7 @@ The catalogue seed comes from `client/src/data/products.js` and is recorded in `
 | `order_items` | Immutable product snapshots, quantities, agreed unit prices, and line totals for an order. |
 | `order_status_history` | Append-only order lifecycle transitions and administrator reasons. |
 | `order_notes` | Private append-only administrator notes linked to orders. |
+| `notification_outbox` | Transactional enquiry/order email events with deduplication, bounded retries, lease-based processing, and delivery status. |
 
 ### Enquiry lifecycle fields
 
@@ -95,6 +96,7 @@ The JSONB `products.images` array is the ordered public image URL list. `product
 | 009 | `009_enquiry_lifecycle.sql` | Extends `contact_inquiries` with lifecycle status and updated timestamps, creates append-only status-history and private-note tables, indexes, constraints, and append-only protections. |
 | 010 | `010_orders.sql` | Creates order, order-item, order-status-history, and private order-note tables with financial constraints, enquiry linkage, indexes, and append-only triggers. |
 | 011 | `011_order_tracking.sql` | Adds nullable tracking-token hash/expiry fields and a unique partial index, preserving existing orders without issued tokens. |
+| 012 | `012_notification_outbox.sql` | Creates the transactional notification outbox with event/resource constraints, deduplication, delivery states, bounded automatic/manual retry counts, and queue/filter indexes. |
 
 Migration `007` deliberately preserves queue retry metadata. Migration tests require the local isolated database `daspar_test_isolated` at `127.0.0.1:5432` and verify migration history before running. Never run that test against another database.
 
@@ -109,6 +111,8 @@ Migration `010_orders.sql` creates:
 
 Migration `011_order_tracking.sql` adds `tracking_token_hash` and `tracking_token_expires_at` to `orders`. Only SHA-256 token hashes are stored; each token is unique, expires after 90 days, and rotation replaces the previously valid hash.
 
+Migration `012_notification_outbox.sql` creates `notification_outbox`. The row is inserted in the same PostgreSQL transaction as its enquiry/order event. Unique `dedupe_key` values suppress duplicate logical events. `event_data` contains only event-specific status snapshots; contact/order details are read from their existing source tables at delivery. Automatic attempts are capped at five; administrators may request at most three manual retry cycles for terminal failures.
+
 Monetary columns use `NUMERIC(12,2)`. Order status, item quantity, financial values and enquiry linkage are constrained in PostgreSQL. Status history and order notes are protected from updates/deletes by database triggers.
 
 ## Transactions and operational behavior
@@ -118,6 +122,7 @@ Monetary columns use `NUMERIC(12,2)`. Order status, item quantity, financial val
 - Password/email changes and password recovery revoke active sessions. Emergency recovery rotates the recovery key in the same transaction.
 - Cloudinary operations coordinate using advisory locks and durable reservations so cleanup does not delete assets still referenced by a product or an in-progress upload.
 - Rate limits are recorded in PostgreSQL and fail closed with `503` if request-protection storage is unavailable.
+- Enquiry and order notification events are enqueued transactionally in `notification_outbox`. Worker claims use `FOR UPDATE SKIP LOCKED` and expiring leases; email provider failures are recorded without rolling back business records.
 - No automatic data-retention purge is implemented for inquiries or audit logs in the inspected repository.
 
 ## Applying migrations

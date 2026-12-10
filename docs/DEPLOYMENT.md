@@ -27,13 +27,13 @@ npm start
 
 `npm run build` renders the catalogue into the source page and uses Vite to write frontend files under `dist/public/`. `npm start` launches `server/server.js`; startup connects to PostgreSQL, applies migrations, seeds the catalogue once if needed, then serves the API and built pages from the same Express process. Configure the host's health check as `GET /api/health`; it returns 200 only when PostgreSQL responds and otherwise 503. Set the host-provided `PORT` to a value accepted by the application (1024–65535).
 
-The server process handles `SIGTERM` and `SIGINT` for graceful shutdown and stops scheduled image cleanup before closing PostgreSQL connections.
+The server process handles `SIGTERM` and `SIGINT` for graceful shutdown and stops scheduled image cleanup and notification delivery before closing PostgreSQL connections. The notification outbox worker runs inside this API process; do not launch a separate worker process against the same application without an explicit deployment change.
 
 ## Required and optional settings
 
 Use the [Local setup environment reference](LOCAL_SETUP.md#environment-reference) as the exhaustive variable inventory. At minimum configure private `DATABASE_URL` and `SESSION_SECRET`, `NODE_ENV=production`, `SERVER_HOST=0.0.0.0`, exact HTTPS `PUBLIC_ORIGIN` and `CORS_ORIGINS`, and TLS settings appropriate for the database provider. Configure `TRUST_PROXY_HOPS`, cookie settings, and a temporary owner setup token only when required.
 
-Configure `CLOUDINARY_URL` only after approving and testing image storage. Configure `RESEND_API_KEY`, `EMAIL_FROM`, and `CONTACT_RECIPIENT_EMAIL` only after verifying the sender/domain and testing email behavior. Keep the 32-byte backup encryption key separate from encrypted backup files.
+Configure `CLOUDINARY_URL` only after approving and testing image storage. Configure `RESEND_API_KEY`, `EMAIL_FROM`, and `CONTACT_RECIPIENT_EMAIL` only after verifying the sender/domain and testing email behavior. `NOTIFICATIONS_ENABLED` defaults to `true`; set it to `false` to pause outbox delivery while retaining queued events. `NOTIFICATION_POLL_INTERVAL_MS` defaults to 5000 and accepts 1000–300000. Monitor notification backlog through the protected admin API. Keep the 32-byte backup encryption key separate from encrypted backup files.
 
 ## First-owner setup
 

@@ -67,7 +67,7 @@ The complete command list is defined in `package.json`.
 
 ## Backend integration tests
 
-Backend integration tests can alter products and services, insert inquiries and lifecycle records, create synthetic orders and notes, exercise setup/authentication, and clean synthetic records. Their main API suite refuses to proceed unless `NODE_ENV=test`, the configured database hostname is loopback, and its name contains a separate `test` segment. It also requires synthetic `TEST_ADMIN_EMAIL` and `TEST_ADMIN_PASSWORD` values. Some focused migration tests have an even stricter hard-coded target: `127.0.0.1:5432/daspar_test_isolated` with migrations 001–011 applied.
+Backend integration tests can alter products and services, insert inquiries and lifecycle records, create synthetic orders, notes and notification outbox records, exercise setup/authentication, and clean synthetic records. Their main API suite refuses to proceed unless `NODE_ENV=test`, the configured database hostname is loopback, and its name contains a separate `test` segment. It also requires synthetic `TEST_ADMIN_EMAIL` and `TEST_ADMIN_PASSWORD` values. Some focused migration tests have an even stricter hard-coded target: `127.0.0.1:5432/daspar_test_isolated` with migrations 001–012 applied.
 
 Use only a dedicated disposable database and synthetic credentials. Verify the target before running the suite. Never run these tests against production or a shared database.
 
@@ -102,6 +102,8 @@ The complete application configuration is loaded by `server/config.js`; backup t
 | `ADMIN_SETUP_TOKEN`, `ADMIN_SETUP_TOKEN_EXPIRES_AT` | Temporary first-owner setup authorization and expiry. The token must be 32 random bytes encoded as 43-character base64url; expiry must be in the future and no more than 14 days ahead. Never expose the token. |
 | `CLOUDINARY_URL` | Optional private Cloudinary credentials for product image uploads and remote cleanup. |
 | `RESEND_API_KEY`, `EMAIL_FROM`, `CONTACT_RECIPIENT_EMAIL` | Optional Resend email integration settings. Recipient defaults to the DASPAR business email in `.env.example`. |
+| `NOTIFICATIONS_ENABLED` | Enables the scheduled database-outbox worker; accepts `true` or `false`, defaults to `true`. Disabled mode retains queued records without delivery. |
+| `NOTIFICATION_POLL_INTERVAL_MS` | Worker polling interval, 1,000–300,000 ms; defaults to 5,000 ms. |
 | `BACKUP_ENCRYPTION_KEY` | Required only for backup/restore; exactly 64 hexadecimal characters representing 32 bytes. |
 | `BACKUP_DIR` | Backup output directory relative to project root unless absolute; default `backups`. |
 | `BACKUP_RETENTION_DAYS` | Encrypted-backup retention used when creating backups; integer 1–3650, default 30. |
