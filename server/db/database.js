@@ -2052,6 +2052,353 @@ export class Database {
     return result.rows.map((row) => ({ ...row, timestamp: mapDate(row.timestamp) }));
   }
 
+  async getDashboardOverview({ startAt, endExclusive }) {
+    const result = await this.pool.query(
+      `SELECT
+        (SELECT jsonb_build_object(
+          'total', COUNT(*)::int,
+          'available', COUNT(*) FILTER (WHERE availability='in_stock')::int,
+          'unavailable', COUNT(*) FILTER (WHERE availability<>'in_stock')::int
+        ) FROM products) AS products,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+          'categoryId', category_id, 'label', label, 'productCount', product_count
+        ) ORDER BY sort_order, category_id), '[]'::jsonb)
+         FROM (
+           SELECT c.id AS category_id, c.label, c.sort_order, COUNT(p.id)::int AS product_count
+           FROM categories c LEFT JOIN products p ON p.category_id=c.id
+           GROUP BY c.id, c.label, c.sort_order
+         ) category_counts) AS "productDistributionByCategory",
+        (SELECT jsonb_build_object(
+          'total', COUNT(*)::int,
+          'withProducts', COUNT(*) FILTER (WHERE product_count>0)::int,
+          'withoutProducts', COUNT(*) FILTER (WHERE product_count=0)::int
+        ) FROM (
+          SELECT c.id, COUNT(p.id) AS product_count
+          FROM categories c LEFT JOIN products p ON p.category_id=c.id
+          GROUP BY c.id
+        ) category_totals) AS categories,
+        (SELECT jsonb_build_object(
+          'total', COUNT(*)::int,
+          'active', COUNT(*) FILTER (WHERE active)::int,
+          'inactive', COUNT(*) FILTER (WHERE NOT active)::int
+        ) FROM services) AS services,
+        (SELECT jsonb_build_object(
+          'total', COUNT(*)::int,
+          'new', COUNT(*) FILTER (WHERE status='new')::int,
+          'pending', COUNT(*) FILTER (WHERE status IN ('new','in_progress'))::int,
+          'inProgress', COUNT(*) FILTER (WHERE status='in_progress')::int,
+          'resolved', COUNT(*) FILTER (WHERE status='resolved')::int,
+          'closed', COUNT(*) FILTER (WHERE status='closed')::int,
+          'receivedInPeriod', COUNT(*) FILTER (WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz)::int
+        ) FROM contact_inquiries) AS enquiries,
+        (SELECT jsonb_build_object(
+          'total', COUNT(*)::int,
+          'byStatus', jsonb_build_object(
+            'draft', COUNT(*) FILTER (WHERE status='draft')::int,
+            'confirmed', COUNT(*) FILTER (WHERE status='confirmed')::int,
+            'preparing', COUNT(*) FILTER (WHERE status='preparing')::int,
+            'ready', COUNT(*) FILTER (WHERE status='ready')::int,
+            'out_for_delivery', COUNT(*) FILTER (WHERE status='out_for_delivery')::int,
+            'delivered', COUNT(*) FILTER (WHERE status='delivered')::int,
+            'cancelled', COUNT(*) FILTER (WHERE status='cancelled')::int
+          )
+        ) FROM orders) AS orders,
+        (SELECT jsonb_build_object(
+          'total', COUNT(*)::int,
+          'sent', COUNT(*) FILTER (WHERE status='sent')::int,
+          'pending', COUNT(*) FILTER (WHERE status='pending')::int,
+          'processing', COUNT(*) FILTER (WHERE status='processing')::int,
+          'failed', COUNT(*) FILTER (WHERE status='failed')::int,
+          'successRate', COALESCE(ROUND(
+            100.0 * COUNT(*) FILTER (WHERE status='sent') / NULLIF(COUNT(*), 0), 2
+          ), 0)::float8
+        ) FROM notification_outbox) AS notifications`,
+      [startAt, endExclusive],
+    );
+    return result.rows[0];
+  }
+
+  async getOrderReport({ startAt, endExclusive, previousStartAt, previousEndExclusive, groupBy }) {
+    const result = await this.pool.query(
+      `WITH period_orders AS (
+         SELECT status,currency,total_amount,created_at
+         FROM orders WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
+       ), previous_orders AS (
+         SELECT status FROM orders WHERE created_at >= $3::timestamptz AND created_at < $4::timestamptz
+       ), status_counts AS (
+         SELECT status,COUNT(*)::int AS count FROM period_orders GROUP BY status
+       ), trend_counts AS (
+         SELECT date_trunc($5::text,created_at,'UTC') AS bucket,COUNT(*)::int AS count,
+                COUNT(*) FILTER (WHERE status='cancelled')::int AS cancelled
+         FROM period_orders GROUP BY bucket
+       ), order_values AS (
+         SELECT currency,COUNT(*)::int AS order_count,
+                SUM(total_amount) AS total_order_value,
+                AVG(total_amount)::numeric(20,2) AS average_order_value
+         FROM period_orders WHERE status<>'cancelled' GROUP BY currency
+       )
+       SELECT
+         (SELECT COUNT(*)::int FROM period_orders) AS "totalOrders",
+         COALESCE((SELECT jsonb_object_agg(status,count) FROM status_counts), '{}'::jsonb) AS "ordersByStatus",
+         COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'date',to_char(bucket AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+           'count',count,'cancelled',cancelled
+         ) ORDER BY bucket) FROM trend_counts), '[]'::jsonb) AS trends,
+         COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'currency',currency,'orderCount',order_count,
+           'orderValue',total_order_value::text,
+           'averageOrderValue',average_order_value::text
+         ) ORDER BY currency) FROM order_values), '[]'::jsonb) AS "orderValueByCurrency",
+         (SELECT COUNT(*)::int FROM period_orders WHERE status='cancelled') AS "cancelledOrders",
+         COALESCE(ROUND(100.0 *
+           (SELECT COUNT(*) FROM period_orders WHERE status='cancelled') /
+           NULLIF((SELECT COUNT(*) FROM period_orders),0),2),0)::float8 AS "cancellationRate",
+         (SELECT COUNT(*)::int FROM previous_orders) AS "previousTotalOrders"`,
+      [startAt, endExclusive, previousStartAt, previousEndExclusive, groupBy],
+    );
+    return result.rows[0];
+  }
+
+  async getEnquiryReport({ startAt, endExclusive, previousStartAt, previousEndExclusive, groupBy }) {
+    const result = await this.pool.query(
+      `WITH period_enquiries AS (
+         SELECT id,status,created_at FROM contact_inquiries
+         WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
+       ), previous_enquiries AS (
+         SELECT id FROM contact_inquiries WHERE created_at >= $3::timestamptz AND created_at < $4::timestamptz
+       ), first_resolution AS (
+         SELECT e.id,MIN(h.changed_at) AS resolved_at,e.created_at
+         FROM contact_inquiries e
+         JOIN enquiry_status_history h ON h.enquiry_id=e.id AND h.new_status='resolved'
+         WHERE h.changed_at >= e.created_at
+         GROUP BY e.id,e.created_at
+       ), trend_counts AS (
+         SELECT date_trunc($5::text,created_at,'UTC') AS bucket,COUNT(*)::int AS count
+         FROM period_enquiries GROUP BY bucket
+       ), status_counts AS (
+         SELECT status,COUNT(*)::int AS count FROM period_enquiries GROUP BY status
+       )
+       SELECT
+         (SELECT COUNT(*)::int FROM period_enquiries) AS "totalEnquiries",
+         COALESCE((SELECT jsonb_object_agg(status,count) FROM status_counts), '{}'::jsonb) AS "enquiriesByStatus",
+         COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'date',to_char(bucket AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'count',count
+         ) ORDER BY bucket)
+           FROM trend_counts), '[]'::jsonb) AS trends,
+         (SELECT COUNT(*)::int FROM first_resolution
+           WHERE resolved_at >= $1::timestamptz AND resolved_at < $2::timestamptz) AS "resolvedInPeriod",
+         (SELECT AVG(EXTRACT(EPOCH FROM (resolved_at-created_at))/60)::float8
+           FROM first_resolution WHERE resolved_at >= $1::timestamptz AND resolved_at < $2::timestamptz)
+           AS "averageResolutionMinutes",
+         (SELECT COUNT(*)::int FROM previous_enquiries) AS "previousTotalEnquiries",
+         (SELECT COUNT(*)::int FROM first_resolution
+           WHERE resolved_at >= $3::timestamptz AND resolved_at < $4::timestamptz) AS "previousResolvedInPeriod"`,
+      [startAt, endExclusive, previousStartAt, previousEndExclusive, groupBy],
+    );
+    return result.rows[0];
+  }
+
+  async getProductReport({ startAt, endExclusive, groupBy }) {
+    const result = await this.pool.query(
+      `WITH category_counts AS (
+         SELECT c.id AS category_id,c.label,c.sort_order,COUNT(p.id)::int AS product_count
+         FROM categories c LEFT JOIN products p ON p.category_id=c.id
+         GROUP BY c.id,c.label,c.sort_order
+       ), created_trends AS (
+         SELECT date_trunc($3::text,p.created_at,'UTC') AS bucket,COUNT(*)::int AS count
+         FROM products p WHERE p.created_at >= $1::timestamptz AND p.created_at < $2::timestamptz
+         GROUP BY bucket
+       )
+       SELECT
+         (SELECT COUNT(*)::int FROM products) AS "totalProducts",
+         (SELECT COUNT(*)::int FROM products WHERE availability='in_stock') AS "availableProducts",
+         (SELECT COUNT(*)::int FROM products WHERE availability<>'in_stock') AS "unavailableProducts",
+         COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'categoryId',category_id,'label',label,'productCount',product_count
+         ) ORDER BY product_count DESC,label,category_id) FROM category_counts), '[]'::jsonb) AS "productsByCategory",
+         COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'date',to_char(bucket AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'count',count
+         ) ORDER BY bucket)
+           FROM created_trends), '[]'::jsonb) AS trends`,
+      [startAt, endExclusive, groupBy],
+    );
+    return result.rows[0];
+  }
+
+  async getRevenueReport({ startAt, endExclusive, previousStartAt, previousEndExclusive }) {
+    const result = await this.pool.query(
+      `WITH period_orders AS (
+         SELECT currency,total_amount,status FROM orders
+         WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
+       ), previous_orders AS (
+         SELECT currency,total_amount,status FROM orders
+         WHERE created_at >= $3::timestamptz AND created_at < $4::timestamptz
+       ), values_by_currency AS (
+         SELECT currency,COUNT(*)::int AS order_count,SUM(total_amount) AS order_value
+         FROM period_orders WHERE status<>'cancelled' GROUP BY currency
+       )
+       SELECT
+         COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'currency',currency,'orderCount',order_count,'orderValue',order_value::text
+         ) ORDER BY currency) FROM values_by_currency), '[]'::jsonb) AS "orderValueByCurrency",
+         COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'currency',currency,'orderCount',order_count,'orderValue',order_value::text
+         ) ORDER BY currency) FROM (
+           SELECT currency,COUNT(*)::int AS order_count,SUM(total_amount) AS order_value
+           FROM previous_orders WHERE status<>'cancelled' GROUP BY currency
+         ) previous_values), '[]'::jsonb) AS "previousOrderValueByCurrency",
+         (SELECT COUNT(*)::int FROM period_orders WHERE status='cancelled') AS "cancelledOrders",
+         (SELECT COUNT(*)::int FROM period_orders) AS "totalOrders"`,
+      [startAt, endExclusive, previousStartAt, previousEndExclusive],
+    );
+    return result.rows[0];
+  }
+
+  async getNotificationReport({ startAt, endExclusive, previousStartAt, previousEndExclusive, groupBy }) {
+    const result = await this.pool.query(
+      `WITH period_notifications AS (
+         SELECT event_type,status,created_at FROM notification_outbox
+         WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
+       ), type_counts AS (
+         SELECT event_type,COUNT(*)::int AS count FROM period_notifications GROUP BY event_type
+       ), trend_counts AS (
+         SELECT date_trunc($5::text,created_at,'UTC') AS bucket,COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE status='sent')::int AS sent,
+                COUNT(*) FILTER (WHERE status='failed')::int AS failed
+         FROM period_notifications GROUP BY bucket
+       ), failure_counts AS (
+         SELECT date_trunc($5::text,updated_at,'UTC') AS bucket,COUNT(*)::int AS count
+         FROM notification_outbox
+         WHERE status='failed' AND updated_at >= $1::timestamptz AND updated_at < $2::timestamptz
+         GROUP BY bucket
+       ), previous_notifications AS (
+         SELECT status FROM notification_outbox
+         WHERE created_at >= $3::timestamptz AND created_at < $4::timestamptz
+       )
+       SELECT
+         (SELECT COUNT(*)::int FROM period_notifications) AS total,
+         (SELECT COUNT(*)::int FROM period_notifications WHERE status='sent') AS sent,
+         (SELECT COUNT(*)::int FROM period_notifications WHERE status='pending') AS pending,
+         (SELECT COUNT(*)::int FROM period_notifications WHERE status='processing') AS processing,
+         (SELECT COUNT(*)::int FROM period_notifications WHERE status='failed') AS failed,
+         COALESCE(ROUND(100.0 * (SELECT COUNT(*) FROM period_notifications WHERE status='sent') /
+           NULLIF((SELECT COUNT(*) FROM period_notifications),0),2),0)::float8 AS "successRate",
+         (SELECT COUNT(*)::int FROM previous_notifications) AS "previousTotal",
+         (SELECT COUNT(*)::int FROM previous_notifications WHERE status='sent') AS "previousSent",
+         (SELECT COUNT(*)::int FROM previous_notifications WHERE status='failed') AS "previousFailed",
+         COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'type',event_type,'count',count
+         ) ORDER BY event_type) FROM type_counts), '[]'::jsonb) AS "byType",
+         COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'date',to_char(bucket AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+           'total',total,'sent',sent,'failed',failed
+         ) ORDER BY bucket) FROM trend_counts), '[]'::jsonb) AS trends,
+         COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'date',to_char(bucket AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'failed',count
+         ) ORDER BY bucket)
+           FROM failure_counts), '[]'::jsonb) AS "failureTrends"`,
+      [startAt, endExclusive, previousStartAt, previousEndExclusive, groupBy],
+    );
+    return result.rows[0];
+  }
+
+  async getRecentActivity({ page = 1, pageSize = 50, type }) {
+    const safePage = Math.max(1, Math.min(Number(page) || 1, 10000));
+    const safePageSize = Math.max(1, Math.min(Number(pageSize) || 50, 100));
+    const result = await this.pool.query(
+      `WITH all_activity AS (
+         SELECT 'order-created:'||o.id::text AS id,'order_created' AS type,
+                o.created_at AS timestamp,'order' AS "entityType",o.id::text AS "entityId",
+                'Order created' AS summary
+         FROM orders o
+         UNION ALL
+         SELECT 'order-status:'||h.id::text,'order_status_changed',h.changed_at,'order',h.order_id::text,
+                'Order status changed from '||COALESCE(h.from_status,'unknown')||' to '||h.to_status
+         FROM order_status_history h
+         UNION ALL
+         SELECT 'enquiry-created:'||e.id::text,'enquiry_received',e.created_at,'enquiry',e.id::text,
+                'New enquiry received'
+         FROM contact_inquiries e
+         UNION ALL
+         SELECT 'enquiry-status:'||h.id::text,'enquiry_status_changed',h.changed_at,'enquiry',h.enquiry_id::text,
+                'Enquiry status changed from '||COALESCE(h.previous_status,'unknown')||' to '||h.new_status
+         FROM enquiry_status_history h
+         UNION ALL
+         SELECT 'audit:'||a.id::text,
+                CASE a.action
+                  WHEN 'CREATE_PRODUCT' THEN 'product_created'
+                  WHEN 'UPDATE_PRODUCT' THEN 'product_updated'
+                  WHEN 'DELETE_PRODUCT' THEN 'product_deleted'
+                  WHEN 'UPLOAD_IMAGES' THEN 'product_images_changed'
+                  WHEN 'REMOVE_PRODUCT_IMAGE' THEN 'product_images_changed'
+                  WHEN 'CREATE_CATEGORY' THEN 'category_created'
+                  WHEN 'UPDATE_CATEGORY' THEN 'category_updated'
+                  WHEN 'DELETE_CATEGORY' THEN 'category_deleted'
+                  WHEN 'CREATE_SERVICE' THEN 'service_created'
+                  WHEN 'UPDATE_SERVICE' THEN 'service_updated'
+                  WHEN 'DELETE_SERVICE' THEN 'service_deleted'
+                  WHEN 'UPDATE_ORDER' THEN 'order_updated'
+                  WHEN 'RETRY_NOTIFICATION' THEN 'notification_retry_requested'
+                END,
+                a.created_at,
+                CASE WHEN a.action LIKE '%_PRODUCT' OR a.action IN ('UPLOAD_IMAGES','REMOVE_PRODUCT_IMAGE')
+                  THEN 'product'
+                  WHEN a.action LIKE '%_CATEGORY' THEN 'category'
+                  WHEN a.action LIKE '%_SERVICE' THEN 'service'
+                  WHEN a.action='UPDATE_ORDER' THEN 'order'
+                  ELSE 'notification'
+                END,
+                a.product_id,
+                CASE a.action
+                  WHEN 'CREATE_PRODUCT' THEN 'Product created'
+                  WHEN 'UPDATE_PRODUCT' THEN 'Product updated'
+                  WHEN 'DELETE_PRODUCT' THEN 'Product deleted'
+                  WHEN 'UPLOAD_IMAGES' THEN 'Product images changed'
+                  WHEN 'REMOVE_PRODUCT_IMAGE' THEN 'Product images changed'
+                  WHEN 'CREATE_CATEGORY' THEN 'Category created'
+                  WHEN 'UPDATE_CATEGORY' THEN 'Category updated'
+                  WHEN 'DELETE_CATEGORY' THEN 'Category deleted'
+                  WHEN 'CREATE_SERVICE' THEN 'Service created'
+                  WHEN 'UPDATE_SERVICE' THEN 'Service updated'
+                  WHEN 'DELETE_SERVICE' THEN 'Service deleted'
+                  WHEN 'UPDATE_ORDER' THEN 'Order details updated'
+                  WHEN 'RETRY_NOTIFICATION' THEN 'Notification retry requested'
+                END
+         FROM audit_logs a
+         WHERE a.action IN (
+           'CREATE_PRODUCT','UPDATE_PRODUCT','DELETE_PRODUCT','UPLOAD_IMAGES','REMOVE_PRODUCT_IMAGE',
+           'CREATE_CATEGORY','UPDATE_CATEGORY','DELETE_CATEGORY',
+           'CREATE_SERVICE','UPDATE_SERVICE','DELETE_SERVICE',
+           'UPDATE_ORDER','RETRY_NOTIFICATION'
+         )
+         UNION ALL
+         SELECT 'notification-failed:'||n.id::text,'notification_failed',n.updated_at,
+                'notification',n.id::text,'Notification delivery failed'
+         FROM notification_outbox n WHERE n.status='failed'
+       ), filtered_activity AS (
+         SELECT * FROM all_activity WHERE $1::text IS NULL OR type=$1
+       )
+       SELECT COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                'id',id,'type',type,'timestamp',timestamp,
+                'entityType',"entityType",'entityId',"entityId",'summary',summary
+              ) ORDER BY timestamp DESC,id DESC)
+              FROM (
+                SELECT * FROM filtered_activity
+                ORDER BY timestamp DESC,id DESC
+                LIMIT $2 OFFSET $3
+              ) page_rows), '[]'::jsonb) AS activities,
+              (SELECT COUNT(*)::int FROM filtered_activity) AS total`,
+      [type || null, safePageSize, (safePage - 1) * safePageSize],
+    );
+    return {
+      activities: result.rows[0].activities.map((row) => ({
+        ...row,
+        timestamp: mapDate(row.timestamp),
+      })),
+      total: result.rows[0].total,
+    };
+  }
+
   async getStats() {
     const result = await this.pool.query(
       `SELECT COUNT(*)::int AS "totalProducts",

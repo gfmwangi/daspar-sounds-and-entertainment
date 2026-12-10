@@ -97,6 +97,7 @@ The JSONB `products.images` array is the ordered public image URL list. `product
 | 010 | `010_orders.sql` | Creates order, order-item, order-status-history, and private order-note tables with financial constraints, enquiry linkage, indexes, and append-only triggers. |
 | 011 | `011_order_tracking.sql` | Adds nullable tracking-token hash/expiry fields and a unique partial index, preserving existing orders without issued tokens. |
 | 012 | `012_notification_outbox.sql` | Creates the transactional notification outbox with event/resource constraints, deduplication, delivery states, bounded automatic/manual retry counts, and queue/filter indexes. |
+| 013 | `013_reporting_indexes.sql` | Adds indexes for product creation trends, globally ordered enquiry/order status activity, and currently failed notification activity. |
 
 Migration `007` deliberately preserves queue retry metadata. Migration tests require the local isolated database `daspar_test_isolated` at `127.0.0.1:5432` and verify migration history before running. Never run that test against another database.
 
@@ -112,6 +113,8 @@ Migration `010_orders.sql` creates:
 Migration `011_order_tracking.sql` adds `tracking_token_hash` and `tracking_token_expires_at` to `orders`. Only SHA-256 token hashes are stored; each token is unique, expires after 90 days, and rotation replaces the previously valid hash.
 
 Migration `012_notification_outbox.sql` creates `notification_outbox`. The row is inserted in the same PostgreSQL transaction as its enquiry/order event. Unique `dedupe_key` values suppress duplicate logical events. `event_data` contains only event-specific status snapshots; contact/order details are read from their existing source tables at delivery. Automatic attempts are capped at five; administrators may request at most three manual retry cycles for terminal failures.
+
+Migration `013_reporting_indexes.sql` adds non-destructive indexes used by date-bounded catalogue reports and recent activity. It does not add or alter business data or historical migrations.
 
 Monetary columns use `NUMERIC(12,2)`. Order status, item quantity, financial values and enquiry linkage are constrained in PostgreSQL. Status history and order notes are protected from updates/deletes by database triggers.
 
