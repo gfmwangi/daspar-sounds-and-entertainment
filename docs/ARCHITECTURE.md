@@ -38,6 +38,7 @@ flowchart LR
 4. PostgreSQL initialization pings the database, applies pending migrations, and seeds the initial catalogue once under a stable seed key. Later startup does not overwrite catalogue edits.
 5. Image bytes are validated in a private temporary directory and sent to Cloudinary only when configured. PostgreSQL records provider IDs and manages durable cleanup queues/reservations.
 6. Enquiry and order lifecycle changes enqueue notification rows in the same PostgreSQL transaction as the business event. A bounded background worker claims rows with row locks and delivers them through the shared Resend transport; provider failures retry independently and do not roll back business data.
+7. Protected dashboard and reporting endpoints aggregate product, service, enquiry, order, notification, and activity data in PostgreSQL. Period inputs are UTC-bounded and parameterized; payment-confirmed revenue is unavailable because payment records are not modeled.
 
 ## Authentication and trust boundaries
 

@@ -29,6 +29,10 @@ import {
   notificationService,
   validateNotificationListQuery,
 } from "../services/notificationService.js";
+import {
+  normalizeActivityQuery,
+  normalizeReportingQuery,
+} from "../services/reportingService.js";
 
 const router = express.Router();
 const allowedImageTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
@@ -354,6 +358,193 @@ router.get("/stats", requireAdmin, async (req, res) => {
     return res.json(await db.getStats());
   } catch {
     return res.status(503).json({ error: "Dashboard statistics are temporarily unavailable." });
+  }
+});
+
+router.get("/dashboard/overview", requireAdmin, async (req, res) => {
+  const parsed = normalizeReportingQuery(req.query, { includeGroupBy: false });
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  try {
+    const summary = await db.getDashboardOverview({
+      startAt: parsed.startAt,
+      endExclusive: parsed.endExclusive,
+    });
+    const orderStatuses = summary.orders.byStatus;
+    summary.orders = {
+      ...summary.orders,
+      pending: orderStatuses.draft || 0,
+      confirmed: orderStatuses.confirmed || 0,
+      preparing: orderStatuses.preparing || 0,
+      ready: orderStatuses.ready || 0,
+      dispatched: orderStatuses.out_for_delivery || 0,
+      delivered: orderStatuses.delivered || 0,
+      cancelled: orderStatuses.cancelled || 0,
+    };
+    return res.json({
+      reportingPeriod: parsed.period,
+      summary,
+    });
+  } catch {
+    return res.status(503).json({ error: "Dashboard overview is temporarily unavailable." });
+  }
+});
+
+router.get("/dashboard/recent-activity", requireAdmin, async (req, res) => {
+  const parsed = normalizeActivityQuery(req.query);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  try {
+    const result = await db.getRecentActivity(parsed);
+    return res.json({
+      activities: result.activities,
+      pagination: {
+        page: parsed.page,
+        pageSize: parsed.pageSize,
+        total: result.total,
+        totalPages: Math.max(1, Math.ceil(result.total / parsed.pageSize)),
+      },
+    });
+  } catch {
+    return res.status(503).json({ error: "Recent activity is temporarily unavailable." });
+  }
+});
+
+router.get("/reports/orders", requireAdmin, async (req, res) => {
+  const parsed = normalizeReportingQuery(req.query);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  try {
+    const result = await db.getOrderReport(parsed);
+    const ordersByStatus = Object.fromEntries([
+      "draft", "confirmed", "preparing", "ready", "out_for_delivery", "delivered", "cancelled",
+    ].map((status) => [status, result.ordersByStatus[status] || 0]));
+    const change = result.totalOrders - result.previousTotalOrders;
+    return res.json({
+      reportingPeriod: parsed.period,
+      summary: {
+        totalOrders: result.totalOrders,
+        ordersByStatus,
+        cancelledOrders: result.cancelledOrders,
+        cancellationRate: result.cancellationRate,
+        orderValueByCurrency: result.orderValueByCurrency,
+      },
+      trends: result.trends,
+      comparison: {
+        previousTotalOrders: result.previousTotalOrders,
+        change,
+        percentChange: result.previousTotalOrders === 0
+          ? null
+          : Number(((change / result.previousTotalOrders) * 100).toFixed(2)),
+      },
+    });
+  } catch {
+    return res.status(503).json({ error: "Order reports are temporarily unavailable." });
+  }
+});
+
+router.get("/reports/enquiries", requireAdmin, async (req, res) => {
+  const parsed = normalizeReportingQuery(req.query);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  try {
+    const result = await db.getEnquiryReport(parsed);
+    const enquiriesByStatus = Object.fromEntries(
+      ["new", "in_progress", "resolved", "closed"].map((status) => [status, result.enquiriesByStatus[status] || 0]),
+    );
+    const totalChange = result.totalEnquiries - result.previousTotalEnquiries;
+    return res.json({
+      reportingPeriod: parsed.period,
+      summary: {
+        totalEnquiries: result.totalEnquiries,
+        enquiriesByStatus,
+        resolvedInPeriod: result.resolvedInPeriod,
+        averageResolutionMinutes: result.averageResolutionMinutes,
+      },
+      trends: result.trends,
+      comparison: {
+        previousTotalEnquiries: result.previousTotalEnquiries,
+        totalChange,
+        previousResolvedInPeriod: result.previousResolvedInPeriod,
+        resolvedChange: result.resolvedInPeriod - result.previousResolvedInPeriod,
+      },
+    });
+  } catch {
+    return res.status(503).json({ error: "Enquiry reports are temporarily unavailable." });
+  }
+});
+
+router.get("/reports/products", requireAdmin, async (req, res) => {
+  const parsed = normalizeReportingQuery(req.query);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  try {
+    const result = await db.getProductReport(parsed);
+    return res.json({
+      reportingPeriod: parsed.period,
+      summary: {
+        totalProducts: result.totalProducts,
+        availableProducts: result.availableProducts,
+        unavailableProducts: result.unavailableProducts,
+        productsByCategory: result.productsByCategory,
+        topCategories: result.productsByCategory.filter((category) => category.productCount > 0).slice(0, 5),
+      },
+      trends: result.trends,
+      comparison: null,
+    });
+  } catch {
+    return res.status(503).json({ error: "Product reports are temporarily unavailable." });
+  }
+});
+
+router.get("/reports/revenue", requireAdmin, async (req, res) => {
+  const parsed = normalizeReportingQuery(req.query, { includeGroupBy: false });
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  try {
+    const result = await db.getRevenueReport(parsed);
+    return res.json({
+      reportingPeriod: parsed.period,
+      summary: {
+        totalOrders: result.totalOrders,
+        cancelledOrders: result.cancelledOrders,
+        orderValueByCurrency: result.orderValueByCurrency,
+        confirmedRevenue: null,
+        revenueAvailable: false,
+        revenueLimitation: "Payment and settlement records are not implemented; order value is not confirmed revenue.",
+      },
+      comparison: {
+        previousOrderValueByCurrency: result.previousOrderValueByCurrency,
+      },
+    });
+  } catch {
+    return res.status(503).json({ error: "Revenue reports are temporarily unavailable." });
+  }
+});
+
+router.get("/reports/notifications", requireAdmin, async (req, res) => {
+  const parsed = normalizeReportingQuery(req.query);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  try {
+    const result = await db.getNotificationReport(parsed);
+    return res.json({
+      reportingPeriod: parsed.period,
+      summary: {
+        total: result.total,
+        sent: result.sent,
+        pending: result.pending,
+        processing: result.processing,
+        failed: result.failed,
+        successRate: result.successRate,
+        byType: result.byType,
+      },
+      trends: result.trends,
+      failureTrends: result.failureTrends,
+      comparison: {
+        previousTotal: result.previousTotal,
+        previousSent: result.previousSent,
+        previousFailed: result.previousFailed,
+        totalChange: result.total - result.previousTotal,
+        sentChange: result.sent - result.previousSent,
+        failedChange: result.failed - result.previousFailed,
+      },
+    });
+  } catch {
+    return res.status(503).json({ error: "Notification reports are temporarily unavailable." });
   }
 });
 

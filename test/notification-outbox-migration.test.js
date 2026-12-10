@@ -42,7 +42,7 @@ test("migration runner records migration 012 inside its transaction", async () =
   };
   const versions = await runMigrations({ connect: async () => client });
 
-  assert.equal(versions.at(-1), "012");
+  assert.ok(versions.includes("012"));
   assert.ok(appliedMigration);
   assert.ok(events.some((event) => event.sql === "COMMIT" && !event.inTransaction));
 });

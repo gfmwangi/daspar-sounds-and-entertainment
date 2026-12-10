@@ -55,6 +55,13 @@ All recovery endpoints have database-backed rate limits. Passwords are never ret
 | Method and path | Auth | Behavior |
 | --- | --- | --- |
 | `GET /api/admin/stats` | Admin | Returns `totalProducts`, `inStock`, and distinct `totalPhotos`. |
+| `GET /api/admin/dashboard/overview` | Admin | Returns aggregate product, category, service, enquiry, order, and notification metrics. |
+| `GET /api/admin/dashboard/recent-activity` | Admin | Returns paginated, sanitized business and administrative activity. |
+| `GET /api/admin/reports/orders` | Admin | Returns period-based order counts, status distribution, cancellation, order-value, and trend data. |
+| `GET /api/admin/reports/enquiries` | Admin | Returns enquiry status, volume, resolution, and comparison data. |
+| `GET /api/admin/reports/products` | Admin | Returns current catalogue distribution and period-based creation trends. |
+| `GET /api/admin/reports/revenue` | Admin | Returns order value by currency; confirmed revenue is unavailable without payment records. |
+| `GET /api/admin/reports/notifications` | Admin | Returns notification delivery counts, type distribution, and delivery trends. |
 | `GET /api/admin/inquiries?page=1&pageSize=100&status=new&search=` | Admin | Returns a compatibility-preserved inquiry array, newest first, with pagination/filter/search support. Existing `limit` remains accepted. |
 | `GET /api/admin/products` | Admin | Returns products; supports the same bounded `category` and `q` query values as public catalogue. |
 | `POST /api/admin/products` | Admin + trusted origin | Creates a product from name, category ID, description, specifications, and availability. Image URLs supplied in the request are ignored; images use the upload route. Returns `201`. |
@@ -1002,3 +1009,190 @@ Unexpected global errors may additionally include a `requestId` field.
 - `503`: database/provider unavailable or operation could not be confirmed.
 
 Unexpected errors use a bounded generic JSON response with a request ID. Server diagnostics avoid returning internal exception details to clients. See [Administrator guide](ADMIN_GUIDE.md) for owner workflows and [Architecture](ARCHITECTURE.md) for trust boundaries.
+
+## Dashboard and reporting
+
+All routes in this section require an authenticated administrator session (`daspar_session`). They are mounted only under `/api/admin`; no public aliases are provided. Responses contain aggregate business data and omit customer contact details, private notes, tracking tokens, notification payloads, and provider credentials.
+
+### Reporting date and grouping rules
+
+The overview and report endpoints accept:
+
+- `period`: `7d`, `30d` (default), `90d`, or `365d`.
+- `startDate` and `endDate`: strict calendar dates in `YYYY-MM-DD` form. They are interpreted in UTC; both dates are inclusive. Database filters use `created_at >= startDate 00:00:00Z` and `created_at < (endDate + 1 day) 00:00:00Z`.
+- `groupBy`: `day`, `week`, `month`, or `year` where listed. Weeks use PostgreSQL's UTC week boundary (Monday).
+
+Use either `period` or explicit dates, not both. If only `startDate` is supplied, the API uses that date and the next 29 days; if only `endDate` is supplied, it uses that date and the previous 29 days. Ranges must be ordered and no longer than five years. Invalid, repeated-shape, unsupported, or SQL-like grouping values return `400`. When omitted, `period=30d` is evaluated against the current UTC date. Comparisons use the immediately preceding range of the same duration. Empty periods return zero-valued summaries and empty trend arrays. All responses identify the applied period and timezone.
+
+### `GET /api/admin/dashboard/overview`
+
+Returns consolidated current catalogue, service, enquiry, order, and notification counts. `receivedInPeriod` is based on enquiry creation time; the other totals are current-state snapshots and are not date-filtered.
+
+```json
+{
+  "reportingPeriod": {
+    "startDate": "2026-12-01",
+    "endDate": "2026-12-30",
+    "timezone": "UTC",
+    "startInclusive": true,
+    "endInclusive": true
+  },
+  "summary": {
+    "products": { "total": 30, "available": 24, "unavailable": 6 },
+    "productDistributionByCategory": [
+      { "categoryId": "audio", "label": "Audio", "productCount": 8 }
+    ],
+    "categories": { "total": 10, "withProducts": 8, "withoutProducts": 2 },
+    "services": { "total": 7, "active": 6, "inactive": 1 },
+    "enquiries": {
+      "total": 12, "new": 3, "pending": 5, "inProgress": 2,
+      "resolved": 4, "closed": 1, "receivedInPeriod": 6
+    },
+    "orders": {
+      "total": 9,
+      "byStatus": {
+        "draft": 1, "confirmed": 2, "preparing": 1, "ready": 1,
+        "out_for_delivery": 1, "delivered": 2, "cancelled": 1
+      },
+      "pending": 1, "confirmed": 2, "preparing": 1, "ready": 1,
+      "dispatched": 1, "delivered": 2, "cancelled": 1
+    },
+    "notifications": {
+      "total": 15, "sent": 12, "pending": 1, "processing": 1,
+      "failed": 1, "successRate": 80
+    }
+  }
+}
+```
+
+`available` means `availability='in_stock'`; other product availability states are counted as unavailable. Enquiry `pending` means `new` plus `in_progress`. Order `pending` means `draft`; `dispatched` is the `out_for_delivery` state. Notification success rate is sent records divided by all outbox records, expressed as a percentage (zero when there are no records). `groupBy` is not accepted on this snapshot endpoint.
+
+- `400`: invalid or unsupported date filters.
+- `401`: missing or expired administrator session.
+- `503`: database unavailable.
+
+### `GET /api/admin/dashboard/recent-activity`
+
+Returns a newest-first, paginated stream. Query parameters: `page` (1–10000, default `1`), `pageSize` (1–100, default `50`), and optional `type` from: `order_created`, `order_status_changed`, `order_updated`, `enquiry_received`, `enquiry_status_changed`, `product_created`, `product_updated`, `product_deleted`, `product_images_changed`, `category_created`, `category_updated`, `category_deleted`, `service_created`, `service_updated`, `service_deleted`, `notification_failed`, `notification_retry_requested`.
+
+Activity is assembled from orders and status history, enquiries and status history, selected order/product/category/service audit actions, notification retries, and notifications currently in terminal `failed` state. Status reasons, audit details, admin identities, and customer data are not included. Since product/category/service change activity relies on audit logs, older changes predating audit coverage are not reconstructed.
+
+```json
+{
+  "activities": [
+    {
+      "id": "order-status:00000000-0000-4000-8000-000000000022",
+      "type": "order_status_changed",
+      "timestamp": "2026-12-10T10:00:00.000Z",
+      "entityType": "order",
+      "entityId": "00000000-0000-4000-8000-000000000002",
+      "summary": "Order status changed from confirmed to preparing"
+    }
+  ],
+  "pagination": { "page": 1, "pageSize": 50, "total": 1, "totalPages": 1 }
+}
+```
+
+- `400`: invalid pagination or activity type.
+- `401`: missing or expired administrator session.
+- `503`: database unavailable.
+
+### `GET /api/admin/reports/orders`
+
+Accepts the common date filters and `groupBy`. Returns orders created in the period, counts grouped by their **current** status, cancellation count/rate, and time buckets with order and cancellation counts. `orderValueByCurrency` includes only non-cancelled orders and keeps currencies separate; it is order value, not revenue. Each currency row has `currency`, `orderCount`, `orderValue`, and `averageOrderValue`.
+
+```json
+{
+  "reportingPeriod": { "startDate": "2026-12-01", "endDate": "2026-12-30", "timezone": "UTC", "startInclusive": true, "endInclusive": true, "groupBy": "day" },
+  "summary": {
+    "totalOrders": 9,
+    "ordersByStatus": { "draft": 1, "confirmed": 2, "preparing": 1, "ready": 1, "out_for_delivery": 1, "delivered": 2, "cancelled": 1 },
+    "cancelledOrders": 1,
+    "cancellationRate": 11.11,
+    "orderValueByCurrency": [{ "currency": "KES", "orderCount": 8, "orderValue": "125000.00", "averageOrderValue": "15625.00" }]
+  },
+  "trends": [{ "date": "2026-12-01T00:00:00.000Z", "count": 2, "cancelled": 0 }],
+  "comparison": { "previousTotalOrders": 6, "change": 3, "percentChange": 50 }
+}
+```
+
+`orderValue` and `averageOrderValue` are decimal strings to preserve monetary precision. `percentChange` is `null` when the previous period had no orders. Groups with no records are omitted from trend arrays.
+
+### `GET /api/admin/reports/enquiries`
+
+Accepts the common date filters and `groupBy`. `totalEnquiries`, status counts, and trends concern enquiries created in the selected period; status counts are their current statuses. `resolvedInPeriod` counts distinct enquiries whose first recorded transition to `resolved` occurred within the period. `averageResolutionMinutes` is measured from enquiry creation to that first resolution and is `null` when no qualifying resolution exists. Resolution timing is only available for enquiries with a recorded status-history transition.
+
+```json
+{
+  "reportingPeriod": { "startDate": "2026-12-01", "endDate": "2026-12-30", "timezone": "UTC", "startInclusive": true, "endInclusive": true, "groupBy": "day" },
+  "summary": {
+    "totalEnquiries": 12,
+    "enquiriesByStatus": { "new": 3, "in_progress": 2, "resolved": 5, "closed": 2 },
+    "resolvedInPeriod": 4,
+    "averageResolutionMinutes": 186.5
+  },
+  "trends": [{ "date": "2026-12-01T00:00:00.000Z", "count": 3 }],
+  "comparison": { "previousTotalEnquiries": 8, "totalChange": 4, "previousResolvedInPeriod": 2, "resolvedChange": 2 }
+}
+```
+
+### `GET /api/admin/reports/products`
+
+Accepts the common date filters and `groupBy`. Product totals, availability, category distribution, and top five categories are current catalogue snapshots. The period applies only to `trends`, which counts products created in that period. Category rows with no products remain in `productsByCategory`; `topCategories` contains up to five non-empty categories, ordered by product count.
+
+```json
+{
+  "reportingPeriod": { "startDate": "2026-12-01", "endDate": "2026-12-30", "timezone": "UTC", "startInclusive": true, "endInclusive": true, "groupBy": "day" },
+  "summary": {
+    "totalProducts": 30,
+    "availableProducts": 24,
+    "unavailableProducts": 6,
+    "productsByCategory": [{ "categoryId": "audio", "label": "Audio", "productCount": 8 }],
+    "topCategories": [{ "categoryId": "audio", "label": "Audio", "productCount": 8 }]
+  },
+  "trends": [],
+  "comparison": null
+}
+```
+
+### `GET /api/admin/reports/revenue`
+
+Accepts `period`, `startDate`, and `endDate` (not `groupBy`). The API does **not** claim revenue: the schema has no payment, settlement, or verification records, so `confirmedRevenue` is always `null` and `revenueAvailable` is `false`. `orderValueByCurrency` is the sum and count of non-cancelled order totals created in the period, grouped by currency; it is not evidence that customers paid. Monetary values are decimal strings. Previous-period order values are returned for comparison, also grouped by currency.
+
+```json
+{
+  "reportingPeriod": { "startDate": "2026-12-01", "endDate": "2026-12-30", "timezone": "UTC", "startInclusive": true, "endInclusive": true },
+  "summary": {
+    "totalOrders": 9,
+    "cancelledOrders": 1,
+    "orderValueByCurrency": [{ "currency": "KES", "orderCount": 8, "orderValue": "125000.00" }],
+    "confirmedRevenue": null,
+    "revenueAvailable": false,
+    "revenueLimitation": "Payment and settlement records are not implemented; order value is not confirmed revenue."
+  },
+  "comparison": { "previousOrderValueByCurrency": [] }
+}
+```
+
+### `GET /api/admin/reports/notifications`
+
+Accepts the common date filters and `groupBy`. Counts include notification outbox records created in the selected period, grouped by their current delivery state and event type. `successRate` is sent divided by all such records, as a percentage. `trends` use notification creation time. `failureTrends` count records that are currently terminally failed, bucketed by their latest `updated_at`; the schema does not retain every individual delivery attempt, so this is not an attempt-level failure history.
+
+```json
+{
+  "reportingPeriod": { "startDate": "2026-12-01", "endDate": "2026-12-30", "timezone": "UTC", "startInclusive": true, "endInclusive": true, "groupBy": "day" },
+  "summary": {
+    "total": 15, "sent": 12, "pending": 1, "processing": 1, "failed": 1,
+    "successRate": 80,
+    "byType": [{ "type": "order_created_admin", "count": 3 }]
+  },
+  "trends": [{ "date": "2026-12-01T00:00:00.000Z", "total": 4, "sent": 3, "failed": 1 }],
+  "failureTrends": [{ "date": "2026-12-01T00:00:00.000Z", "failed": 1 }],
+  "comparison": {
+    "previousTotal": 12, "previousSent": 10, "previousFailed": 1,
+    "totalChange": 3, "sentChange": 2, "failedChange": 0
+  }
+}
+```
+
+All reports return `400` for invalid query values, `401` without an administrator session, and `503` when PostgreSQL is unavailable. SQL aggregations run in PostgreSQL with parameterized dates and grouping values; activity is paginated in the database.

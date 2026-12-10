@@ -67,7 +67,7 @@ The complete command list is defined in `package.json`.
 
 ## Backend integration tests
 
-Backend integration tests can alter products and services, insert inquiries and lifecycle records, create synthetic orders, notes and notification outbox records, exercise setup/authentication, and clean synthetic records. Their main API suite refuses to proceed unless `NODE_ENV=test`, the configured database hostname is loopback, and its name contains a separate `test` segment. It also requires synthetic `TEST_ADMIN_EMAIL` and `TEST_ADMIN_PASSWORD` values. Some focused migration tests have an even stricter hard-coded target: `127.0.0.1:5432/daspar_test_isolated` with migrations 001–012 applied.
+Backend integration tests can alter products and services, insert inquiries and lifecycle records, create synthetic orders, notes and notification outbox records, exercise setup/authentication, and clean synthetic records. Their main API suite refuses to proceed unless `NODE_ENV=test`, the configured database hostname is loopback, and its name contains a separate `test` segment. It also requires synthetic `TEST_ADMIN_EMAIL` and `TEST_ADMIN_PASSWORD` values. Some focused migration tests have an even stricter hard-coded target: `127.0.0.1:5432/daspar_test_isolated` with migrations 001–013 applied.
 
 Use only a dedicated disposable database and synthetic credentials. Verify the target before running the suite. Never run these tests against production or a shared database.
 

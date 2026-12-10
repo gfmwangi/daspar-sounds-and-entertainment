@@ -14,7 +14,7 @@ At `/admin/login.html`, the browser first checks backend and setup status. Crede
 
 ## Dashboard
 
-The dashboard reveals its content only after the backend validates the session and all protected dashboard data loads. It includes product totals, in-stock count, distinct photo count, the product catalogue, and a protected inquiry view. The dashboard requests the newest 100 inquiries by default and offers refresh. If session verification or data loading fails, protected content remains hidden.
+The dashboard reveals its content only after the backend validates the session and all protected dashboard data loads. Existing dashboard data continues to use the compatibility-preserved statistics and catalogue/inquiry APIs. The backend also exposes authenticated aggregate APIs for overview, paginated recent activity, and order, enquiry, product, revenue, and notification reports. Reporting dates are interpreted as inclusive UTC calendar dates, and results use PostgreSQL aggregations. The product/revenue reports do not establish paid revenue: the application has no payment records.
 
 ### Products
 
